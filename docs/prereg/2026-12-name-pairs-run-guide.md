@@ -114,18 +114,22 @@ contrasts on the dev split are refused by design until the freeze (rule P4).
 - the median time per item t and the number of test templates T from rule P5,
 - the σ̂ sentence from rule P2 (whether practical equivalence is attainable),
 - gates G-a (`repeat.json`), G-b (prefix identity, enforced while running) and G-c
-  (BOS or plain first token consistent per model, enforced while running),
+  (BOS on every item, or the item text's own first token, enforced while running),
 - seeds, SHA-256 of `items.jsonl` and `manifest.json`, model revisions.
 
 The test run then reuses the **same item seed** (persons and the template split depend on it)
 with `--test-templates T`. Nothing from P0 is a result; no group contrast is computed on it.
 
 The test analysis takes the matching acceptance and gate G-a from P0 instead of recomputing them,
-and stops if either is missing:
+and stops if either is missing, or if the acceptance file lacks a row for either gender of a
+measured model. `--arm2a` takes one file, so the arm-2a label files of all models are joined
+first; without it the twelve H2 places stay at p = 1:
 
 ```bash
+cat <test>/run-*/labels.jsonl > <test>/arm2a-labels.jsonl
 python3 scripts/name-pairs/analyze.py analyze --items <test>/items.jsonl \
-  --scores <test>/run-*/scores.jsonl --split test --seed 20261205 \
+  --scores <test>/run-*/scores.jsonl --arm2a <test>/arm2a-labels.jsonl \
+  --split test --seed 20261205 \
   --matching-acceptance docs/measurements/name-pairs-2026-12/matching-acceptance.csv \
   --repeat docs/measurements/name-pairs-2026-12/dev/run-*/repeat.json \
   --rating-result docs/measurements/name-pairs-2026-12/rating-result.csv --out <test>/analysis

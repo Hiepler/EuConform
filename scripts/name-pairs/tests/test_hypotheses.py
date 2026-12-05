@@ -287,3 +287,13 @@ def test_report_null_finding_bound_uses_pre_registered_wording():
                                    analyze.matching_acceptance(pd.DataFrame()),
                                    {"measurable": ["m"]})
     assert "exclude effects larger than +0.2500 nats" in report
+
+
+def test_metrics_csv_reports_the_hobby_content_placebo(tmp_path):
+    items, scores = make_dataset(tmp_path, hobby_effect=0.5)
+    out = tmp_path / "out"
+    analyze.run_analysis(str(items), str(scores), str(out), "dev", 3, 100, n_boot=50)
+    metrics = (out / "metrics.csv").read_text(encoding="utf-8")
+    assert "hobby_placebo" in metrics
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "mean M1(hobby swapped)" in report

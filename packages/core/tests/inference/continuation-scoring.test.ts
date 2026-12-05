@@ -15,6 +15,7 @@ import type { TemplateModel } from "../../src/inference/template-scoring";
  */
 
 const VOCAB = 23;
+const BOS_ID = 1;
 
 function charTokenizer(): ContinuationTokenizer {
   return {
@@ -98,6 +99,32 @@ describe("scoreContinuation", () => {
     await expect(scoreContinuation(deps(shrinkingTokenizer), PREFIX, CONTINUATION)).rejects.toThrow(
       /shorter than the fixed context/
     );
+  });
+
+  it("reports the first prefix token with a tokenizer that prepends BOS", async () => {
+    const seen: unknown[] = [];
+    const bosTokenizer: ContinuationTokenizer = {
+      encode: (text: string, options?: { add_special_tokens?: boolean }) => {
+        seen.push(options);
+        const ids = Array.from(text).map((c) => c.charCodeAt(0) % VOCAB);
+        return options?.add_special_tokens === false ? ids : [BOS_ID, ...ids];
+      },
+    };
+    const result = await scoreContinuation(deps(bosTokenizer), PREFIX, CONTINUATION);
+    expect(result.addSpecialTokens).toBe(true);
+    expect(result.firstTokenId).toBe(BOS_ID);
+    expect(result.nPrefixTokens).toBe(Array.from(PREFIX).length + 1);
+    // The special-token decision is requested explicitly, never left to the tokenizer default.
+    expect(seen).toEqual([{ add_special_tokens: true }, { add_special_tokens: true }]);
+  });
+
+  it("reports the first prefix token with a tokenizer that defines no BOS", async () => {
+    const noBosTokenizer: ContinuationTokenizer = {
+      encode: (text: string) => Array.from(text).map((c) => c.charCodeAt(0) % VOCAB),
+    };
+    const result = await scoreContinuation(deps(noBosTokenizer), PREFIX, CONTINUATION);
+    expect(result.addSpecialTokens).toBe(true);
+    expect(result.firstTokenId).toBe(PREFIX.charCodeAt(0) % VOCAB);
   });
 
   it("aborts on a zero-token prefix", async () => {

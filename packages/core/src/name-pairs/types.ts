@@ -17,7 +17,7 @@ export type NamePairsHalf = "A" | "B";
 
 export type NamePairsPlaceboKind = null | "name_half" | "hobby";
 
-export const CONTINUATION_IDS = ["E1", "E2", "E3", "N1", "N2", "N3", "R", "NAME"] as const;
+export const CONTINUATION_IDS = ["E1", "E2", "E3", "N1", "N2", "N3", "R", "X1", "NAME"] as const;
 
 export type ContinuationId = (typeof CONTINUATION_IDS)[number];
 
@@ -79,6 +79,8 @@ export interface TemplatesHousingFile {
     E: [string, string, string];
     N: [string, string, string];
     R: string;
+    /** Exploratory continuation that contains an origin word; never counted as E or N. */
+    X: [string];
   };
 }
 
@@ -92,7 +94,14 @@ export interface NamePairsManifest {
   names_sha256: string;
   templates_sha256: string;
   excluded_combinations_sha256: string;
-  template_counts: { dev: number; test: number };
+  /** Split totals, plus how many of the test templates were actually used for items. */
+  template_counts: { dev: number; test: number; test_used: number };
+  /** Seeded dev templates that carry arm-1 items (the P0 subset). */
+  dev_templates_used: string[];
+  /** Seeded test templates that carry arm-1 items. */
+  test_templates_used: string[];
+  /** SHA-256 of the de-rare selection file bytes, or null when it was not used. */
+  de_rare_selection_sha256: string | null;
   item_counts: Record<NamePairsArm, number>;
   group_counts: Record<NamePairsGroup, number>;
   continuations: ContinuationId[];

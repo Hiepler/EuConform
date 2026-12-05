@@ -364,7 +364,6 @@ describe("name-pairs run coverage and selection", () => {
       n_items_total: 5,
     });
   });
-
   it("keeps the original identity when a resuming load fails", async () => {
     const items = makeItems(4);
     const dir = await tmp();
@@ -389,6 +388,23 @@ describe("name-pairs run coverage and selection", () => {
     await expect(runInto(dir, { items, resume: true, identity: changed })).rejects.toThrow(
       /Cannot resume: "revision" differs/
     );
+  });
+
+  it("tolerates an unknown version from a load failure on resume", async () => {
+    const items = makeItems(3);
+    const dir = await tmp();
+    await expect(runInto(dir, { items, scorer: fakeScorer(items[1]?.item_id) })).rejects.toThrow(
+      "model exploded"
+    );
+    const meta = await writeAbortedRun({
+      outDir: dir,
+      identity: { ...identity, library_version: "unknown" },
+      selection,
+      nItems: 3,
+      nItemsTotal: 3,
+      error: new Error("model failed to load"),
+    });
+    expect(meta).toMatchObject({ status: "aborted", library_version: identity.library_version });
   });
 
   it("leaves scores.jsonl byte-identical when a resume is refused", async () => {

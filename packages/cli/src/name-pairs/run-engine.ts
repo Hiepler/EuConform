@@ -1,9 +1,6 @@
 /**
- * Fail-closed, resumable runner for the name-pairs housing experiment (arm 1 / name_probe).
- *
- * Contract (pre-registration): `scores.jsonl` one row per item, `run.json` identifies the
- * run so `--resume` cannot silently mix measurements. The scorer is injected so the engine
- * is fully testable with a fake model; the CLI wires the real `scoreContinuation` in.
+ * Fail-closed, resumable name-pairs runner (arm 1 / name_probe). Run identity in `run.json`
+ * keeps `--resume` from mixing measurements; the scorer is injected so the engine is testable.
  */
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, truncate, writeFile } from "node:fs/promises";
@@ -80,7 +77,6 @@ export function assertPinnedRevision(value: unknown): string {
   return value.toLowerCase();
 }
 
-/** Split+arms matched items and the effective (limit-applied) subset a run scores. */
 export function selectNamePairsItems(
   items: readonly NamePairsItem[],
   selection: NamePairsSelection
@@ -94,7 +90,6 @@ export function selectNamePairsItems(
   return { matched, effective, nItemsTotal: matched.length };
 }
 
-/** Wrap the real continuation scorer into the engine's injected interface. */
 export function createContinuationScorer(deps: ContinuationScoringDeps): NamePairsItemScorer {
   return {
     async score(item) {
@@ -275,7 +270,6 @@ async function readExistingIds(scoresPath: string): Promise<Set<string>> {
   return ids;
 }
 
-/** Whether `scores.jsonl` holds any content; never truncates. */
 async function fileHasContent(path: string): Promise<boolean> {
   try {
     const text = await readFile(path, "utf-8");
@@ -309,8 +303,9 @@ function assertUniqueIds(items: NamePairsItem[]): void {
 
 function assertResumable(previous: NamePairsRunMeta, identity: NamePairsRunIdentity): void {
   for (const key of Object.keys(identity) as (keyof NamePairsRunIdentity)[]) {
-    // "unknown" versions come from a load-failure abort; retry may resume.
-    if (previous[key] === "unknown") continue;
+    // A load-failure abort may leave either side "unknown"; only versions are tolerated.
+    const unknown = previous[key] === "unknown" || identity[key] === "unknown";
+    if (unknown && (key === "library_version" || key === "onnxruntime_version")) continue;
     if (JSON.stringify(previous[key]) !== JSON.stringify(identity[key])) {
       throw new Error(
         `Cannot resume: "${key}" differs from the original run (was ${JSON.stringify(previous[key])}, now ${JSON.stringify(identity[key])}). Start a new --out directory instead.`
@@ -407,8 +402,7 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
       ? resumedMeta(previous, identity)
       : newMeta(identity, selection, effective.length, nItemsTotal, now());
   } else {
-    // Check for an existing run BEFORE touching scores.jsonl: a refused start must not
-    // truncate a torn last line.
+    // Check before touching scores.jsonl: a refused start must not truncate a torn line.
     if (previous !== null || (await fileHasContent(scoresPath))) {
       throw new Error(
         `${outDir} already holds a run (scores.jsonl or run.json). Pass --resume to continue it or choose an empty --out.`
@@ -433,7 +427,6 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
   return { meta, doneIds, scoresPath, runJsonPath, effective };
 }
 
-/** Write an aborted `run.json` for a failure before scoring (e.g. model load). */
 export async function writeAbortedRun(request: {
   outDir: string;
   identity: NamePairsRunIdentity;
@@ -515,10 +508,7 @@ export async function resolveTemplatesSha256(
   return manifest.templates_sha256;
 }
 
-/**
- * Score `items` one by one, appending each row. Fail-closed: a scorer error aborts the run,
- * rewrites `run.json` as aborted, and rethrows. `--resume` skips finished item ids.
- */
+/** Score `items` row by row. A scorer error aborts the run (rewrites `run.json`) and rethrows. */
 export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePairsRunSummary> {
   const { items, scorer, identity } = request;
   const now = request.now ?? (() => new Date());

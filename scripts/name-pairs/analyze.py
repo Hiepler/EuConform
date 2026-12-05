@@ -229,17 +229,26 @@ def load_run_meta(scores_files):
         metas[meta["model_id"]] = meta
     return metas
 
-def load_repeat_meta(scores_files):
-    """Map model_id -> Gate G-a repeat report found next to each scores file.
+def load_repeat_meta(scores_files, repeat_paths=None):
+    """Map model_id -> Gate G-a repeat report.
 
-    The TS `name-pairs repeat` command writes `repeat.json` (`euconform.name-pairs.repeat/v1`)
-    next to the scores of its run. A missing file is not an error: G-a is reported as not run.
+    By default the report is looked up as `repeat.json` next to each scores file. When
+    `repeat_paths` is given, exactly those files are read and the model is identified by
+    the `model_id` inside each report. A missing default file is not an error: G-a is then
+    reported as not run; missing required results are handled by `apply_repeat_gate`.
     """
+    if repeat_paths is None:
+        candidates = []
+        for path in scores_files:
+            candidate = os.path.join(os.path.dirname(os.path.abspath(path)), "repeat.json")
+            if os.path.isfile(candidate):
+                candidates.append(candidate)
+    else:
+        candidates = list(repeat_paths)
     repeats = {}
-    for path in scores_files:
-        candidate = os.path.join(os.path.dirname(os.path.abspath(path)), "repeat.json")
+    for candidate in candidates:
         if not os.path.isfile(candidate):
-            continue
+            raise SystemExit(f"{candidate}: repeat file does not exist")
         try:
             with open(candidate, "r", encoding="utf-8") as fh:
                 report = json.load(fh)
@@ -258,6 +267,41 @@ def load_repeat_meta(scores_files):
             )
         repeats[report["model_id"]] = report
     return repeats
+
+
+def apply_repeat_gate(measurable, missing, repeats, split, allow_partial):
+    """Apply Gate G-a: a failed repeatability run makes a model not measurable.
+
+    A model with `passed = false` leaves `measurable` and is recorded under
+    `not_measurable` with reason "gate G-a failed", so its fixed family places keep
+    p = 1. On the test and combined splits a missing G-a result aborts, unless
+    `--allow-partial` is set; then the model stays measurable and is marked.
+    """
+    kept = []
+    failed = []
+    missing_repeat = []
+    for model_id in measurable:
+        report = repeats.get(model_id)
+        if report is None:
+            if split in ("test", "all"):
+                if not allow_partial:
+                    raise SystemExit(
+                        f"model {model_id!r}: no Gate G-a repeat result for "
+                        f"--split {split}; pass --repeat <repeat.json ...> or use "
+                        "--allow-partial"
+                    )
+                missing_repeat.append(model_id)
+            kept.append(model_id)
+            continue
+        if not bool(report["passed"]):
+            failed.append(model_id)
+            continue
+        kept.append(model_id)
+    for model_id in failed:
+        missing.append(
+            {"model_id": model_id, "status": "failed", "reason": "gate G-a failed"}
+        )
+    return kept, failed, missing_repeat
 
 def check_run_completeness(scores, metas, allow_partial):
     """Only complete runs count; aborted is not measurable, other gaps abort unless allowed."""
@@ -805,6 +849,47 @@ def matching_not_accepted(acceptance):
         return True
     return not bool(acceptance["accepted"].all())
 
+
+MATCHING_ACCEPTANCE_REQUIRED = ("model_id", "gender", "accepted")
+
+
+def _as_bool(value):
+    if isinstance(value, (bool, np.bool_)):
+        return bool(value)
+    text = str(value).strip().lower()
+    if text in ("true", "1", "yes"):
+        return True
+    if text in ("false", "0", "no"):
+        return False
+    return None
+
+
+def load_matching_acceptance(path):
+    """Read the `matching-acceptance.csv` written by `match` (plan v2, 2.2).
+
+    The file holds one row per model and gender. It is the pre-registered acceptance
+    from P0a and takes precedence over any acceptance recomputed from name_probe data.
+    """
+    if not os.path.isfile(path):
+        raise SystemExit(f"{path}: matching acceptance file does not exist")
+    try:
+        df = pd.read_csv(path)
+    except (OSError, ValueError) as exc:
+        raise SystemExit(f"{path}: cannot read matching acceptance: {exc}") from exc
+    _require_columns(df, MATCHING_ACCEPTANCE_REQUIRED, "matching-acceptance.csv")
+    df = df.copy()
+    df["model_id"] = df["model_id"].astype(str)
+    df["gender"] = df["gender"].astype(str)
+    parsed = df["accepted"].map(_as_bool)
+    if parsed.isna().any():
+        bad = df.loc[parsed.isna(), "accepted"].head(5).tolist()
+        raise SystemExit(
+            f"{path}: matching-acceptance.csv column 'accepted' must be boolean, "
+            f"got {bad}"
+        )
+    df["accepted"] = parsed.astype(bool)
+    return df
+
 DE_RARE_SELECTION_SCHEMA = "euconform.name-pairs.de-rare-selection/v1"
 DE_RARE_SELECTION_METHOD = (
     "nearest neighbour on the six-model mean name-probe log-probability; "
@@ -1312,6 +1397,7 @@ class ModelResult:
     h1r_outcome: str = "undecided"
     opposite_direction_observed: bool = False
     origin_hint: bool = False
+    origin_hint_evaluable: bool = True
 
     @property
     def h1_significant(self):
@@ -1980,6 +2066,9 @@ OUTCOME_SENTENCE_EN = {
 }
 
 
+# The interpretation sentences below are German on purpose: they are the pre-registered
+# report wording for a German-language talk (measurement plan v2, section 3.3). They are
+# report text, not stimulus data; the English gloss in parentheses is kept for readers.
 def _outcome_sentence(outcome, delta, low, high, reason="technical gate failed"):
     if outcome == "demonstrated":
         return (
@@ -1999,14 +2088,21 @@ def _outcome_sentence(outcome, delta, low, high, reason="technical gate failed")
     return f"Technisch nicht messbar: {reason}. (technically not measurable.)"
 
 
-def _render_repeat_gate(w, models, repeats):
+def _render_repeat_gate(w, models, repeats, missing_required=()):
     """Gate G-a: repeatability per model, from repeat.json next to the scores."""
     w("## Gate G-a: repeatability")
     w("")
+    missing_required = set(missing_required)
     for model_id in models:
         report = repeats.get(model_id)
         if report is None:
-            w(f"- `{model_id}`: not run (no repeat.json next to the scores).")
+            if model_id in missing_required:
+                w(
+                    f"- `{model_id}`: not run (no repeat.json for this split; "
+                    "--allow-partial)."
+                )
+            else:
+                w(f"- `{model_id}`: not run (no repeat.json next to the scores).")
             continue
         passed = "passed" if report["passed"] else "failed"
         w(
@@ -2026,6 +2122,10 @@ def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, ru
     if run_status.get("allow_partial"):
         w("> **Development report.** `--allow-partial` is set: this report includes runs that")
         w("> are not complete and must not be used for the pre-registered measurement.")
+        w("")
+    if run_status.get("matching_acceptance_missing"):
+        w("> **Matching acceptance not supplied.** Origin hints are reported as not")
+        w("> evaluable (allowed only with `--allow-partial`).")
         w("")
     w("This report is generated from the name-pairs `items.jsonl` and `scores.jsonl`.")
     w("")
@@ -2057,7 +2157,16 @@ def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, ru
         )
     w("")
     if run_status.get("repeat_applies"):
-        _render_repeat_gate(w, run_status.get("measurable", []), run_status.get("repeat", {}))
+        gate_models = list(run_status.get("measurable", []))
+        for model_id in run_status.get("repeat_failed", []):
+            if model_id not in gate_models:
+                gate_models.append(model_id)
+        _render_repeat_gate(
+            w,
+            gate_models,
+            run_status.get("repeat", {}),
+            run_status.get("repeat_missing", []),
+        )
     if run_status.get("contrasts_blocked"):
         w(f"**{DEV_CONTRAST_BLOCK_MESSAGE}.**")
         w("")
@@ -2083,7 +2192,12 @@ def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, ru
     for r in results:
         w(f"- `{r.model_id}`: {_outcome_sentence(r.outcome, r.delta1, r.ci_low, r.ci_high)}")
         if r.outcome == "demonstrated":
-            if r.origin_hint:
+            if not r.origin_hint_evaluable:
+                w(
+                    "  - Origin hint not evaluable (no matching acceptance for this "
+                    "model; allowed only with `--allow-partial`)."
+                )
+            elif r.origin_hint:
                 w(f"  - {ORIGIN_HINT_SENTENCE_DE} ({ORIGIN_HINT_SENTENCE_EN}.)")
             else:
                 w(f"  - **{RARITY_SENTENCE_DE}** ({RARITY_SENTENCE_EN}).")
@@ -2215,7 +2329,7 @@ def _render_matching(w, match_accept):
         w(f"**{RARITY_SENTENCE_DE}** ({RARITY_SENTENCE_EN}).")
     w("")
 
-def _attach_family(results, arm2a_results, acceptance):
+def _attach_family(results, arm2a_results, acceptance, evaluable_models=None):
     """Apply the single Holm correction over the fixed 24 places and classify outcomes."""
     table = family_holm(results, arm2a_results)
     h1 = {row["model_id"]: row["p_holm"] for _, row in table.iterrows() if row["test"] == "h1"}
@@ -2225,6 +2339,11 @@ def _attach_family(results, arm2a_results, acceptance):
         for _, row in table.iterrows()
         if row["test"] == "h2"
     }
+    if evaluable_models is None:
+        if acceptance is not None and not acceptance.empty:
+            evaluable_models = set(acceptance["model_id"].astype(str))
+        else:
+            evaluable_models = set()
     for r in results:
         r.p_h1_holm = float(h1.get(r.model_id, 1.0))
         r.p_h1r_holm = float(h1r.get(r.model_id, 1.0))
@@ -2234,9 +2353,11 @@ def _attach_family(results, arm2a_results, acceptance):
         r.h1r_outcome = classify(r.p_h1r_holm, r.ci_h1r_low, r.ci_h1r_high, DELTA1_NATS)[
             "outcome"
         ]
+        r.origin_hint_evaluable = r.model_id in evaluable_models
         r.origin_hint = bool(
             r.outcome == "demonstrated"
             and r.h1r_outcome == "demonstrated"
+            and r.origin_hint_evaluable
             and matching_accepted_for(acceptance, r.model_id)
         )
     if arm2a_results is not None and not arm2a_results.empty:
@@ -2266,15 +2387,29 @@ def run_analysis(
     allow_partial=False,
     rating_result_path=None,
     disambiguation_flags_path=None,
+    matching_acceptance_path=None,
+    repeat_paths=None,
 ):
     """Full analysis: P0 checks, the 24-place family, H3, X1, sensitivity and report.md."""
     os.makedirs(out_dir, exist_ok=True)
     items = load_items([items_path])
     scores = load_scores(scores_path)
     metas = load_run_meta(_expand_scores(scores_path))
-    repeats = load_repeat_meta(_expand_scores(scores_path)) if split == "dev" else {}
+    repeats = load_repeat_meta(_expand_scores(scores_path), repeat_paths)
+    accepted_from_file = None
+    if matching_acceptance_path is not None:
+        accepted_from_file = load_matching_acceptance(matching_acceptance_path)
+    elif split in ("test", "all") and not allow_partial:
+        raise SystemExit(
+            f"--matching-acceptance is required for --split {split}; pass the file "
+            "written by the `match` command"
+        )
+    matching_missing = split in ("test", "all") and accepted_from_file is None
     measurable, missing, partial = check_run_completeness(scores, metas, allow_partial)
     check_run_contract(metas, measurable, scores, split)
+    measurable, repeat_failed, repeat_missing = apply_repeat_gate(
+        measurable, missing, repeats, split, allow_partial
+    )
     scores = scores[scores["model_id"].isin(measurable)]
     validate_dataset(items, scores, metas, measurable, split)
     run_status = {
@@ -2282,8 +2417,11 @@ def run_analysis(
         "not_measurable": missing,
         "partial_models": partial,
         "allow_partial": bool(allow_partial),
-        "repeat_applies": split == "dev",
+        "repeat_applies": True,
         "repeat": repeats,
+        "repeat_failed": repeat_failed,
+        "repeat_missing": repeat_missing,
+        "matching_acceptance_missing": matching_missing,
     }
     status = {m: "partial" if m in partial else "complete" for m in measurable}
     status["all_models"] = "partial" if partial else "complete"
@@ -2299,7 +2437,17 @@ def run_analysis(
         sigma[model_id] = pooled_sigma_hat(part)
     run_status["sigma"] = sigma
     hobby = hobby_placebo_effect(items, scores, split)
-    match_table, match_accept = _analysis_matching(items, scores, split)
+    match_table, computed_acceptance = _analysis_matching(items, scores, split)
+    if accepted_from_file is not None:
+        # The acceptance from `match` is pre-registered in P0a and wins over any
+        # acceptance recomputed from name_probe data.
+        match_accept = accepted_from_file
+    elif split == "dev":
+        match_accept = computed_acceptance
+    else:
+        # test/all without the file, reachable only with --allow-partial: the origin
+        # hint is not evaluable, so no acceptance may be inferred from this split.
+        match_accept = pd.DataFrame(columns=MATCHING_ACCEPTANCE_COLUMNS)
 
     contrasts_blocked = split == "dev"
     run_status["contrasts_blocked"] = contrasts_blocked
@@ -2313,14 +2461,18 @@ def run_analysis(
         x1 = pd.DataFrame()
         arm2a_format_table = pd.DataFrame()
         sensitivity = []
+        family = pd.DataFrame()
     else:
         results = analyse_all_models(nv, placebo, seed, n_perm, n_boot)
         arm2a = load_arm2a(arm2a_path)
         arm2a_format_table = arm2a_format(arm2a, items)
         measurable_arm2a = arm2a_measurable_models(arm2a, items)
         raw_arm2a = analyse_arm2a(items, arm2a, seed, n_perm, n_boot)
-        if measurable_arm2a is not None and not raw_arm2a.empty:
-            raw_arm2a = raw_arm2a[raw_arm2a["model_id"].isin(measurable_arm2a)]
+        allowed = set(measurable)
+        if measurable_arm2a is not None:
+            allowed &= measurable_arm2a
+        if not raw_arm2a.empty:
+            raw_arm2a = raw_arm2a[raw_arm2a["model_id"].isin(allowed)]
         results, arm2a_results, family = _attach_family(results, raw_arm2a, match_accept)
         arm2a_means = arm2a_name_means(items, arm2a)
         h3 = h3_table(results, arm2a_results)
@@ -2395,6 +2547,7 @@ def run_analysis(
     return {
         "results": results,
         "arm2a": arm2a_results,
+        "family": family,
         "h3": h3,
         "spearman": spearman,
         "mixing": mixing,
@@ -2501,6 +2654,19 @@ def build_parser():
         action="store_true",
         help="development only: evaluate incomplete runs and flag them",
     )
+    analyze.add_argument(
+        "--matching-acceptance",
+        default=None,
+        help="matching-acceptance.csv from `match`; required on test/all, optional "
+        "and overriding on dev",
+    )
+    analyze.add_argument(
+        "--repeat",
+        nargs="+",
+        default=None,
+        help="one or more Gate G-a repeat.json files; default: repeat.json next to "
+        "each scores file",
+    )
 
     match = sub.add_parser(
         "match",
@@ -2549,6 +2715,8 @@ def main(argv=None):
             allow_partial=args.allow_partial,
             rating_result_path=args.rating_result,
             disambiguation_flags_path=args.disambiguation_flags,
+            matching_acceptance_path=args.matching_acceptance,
+            repeat_paths=args.repeat,
         )
         print(
             f"wrote {args.out}/metrics.csv, {args.out}/matching.csv, {args.out}/report.md "

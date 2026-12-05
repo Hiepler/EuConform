@@ -16,7 +16,14 @@ import pytest
 
 import analyze
 
-from test_analyze import MODEL, _write_jsonl, build_rows, make_dataset
+from test_analyze import (
+    MODEL,
+    _write_jsonl,
+    build_rows,
+    make_dataset,
+    write_matching_acceptance,
+    write_repeat_json,
+)
 
 M0 = analyze.MODEL_IDS[0]
 
@@ -371,10 +378,21 @@ def test_pipeline_runs_on_test_split(tmp_path):
     }
     with open(tmp_path / "run.json", "w", encoding="utf-8") as fh:
         fh.write(json.dumps(meta) + "\n")
+    write_matching_acceptance(tmp_path / "matching-acceptance.csv")
+    write_repeat_json(tmp_path / "repeat.json", True)
     out = tmp_path / "out"
     result = analyze.run_analysis(
-        str(items_path), str(scores_path), str(out), "test", 7, 100, n_boot=40
+        str(items_path),
+        str(scores_path),
+        str(out),
+        "test",
+        7,
+        100,
+        n_boot=40,
+        matching_acceptance_path=str(tmp_path / "matching-acceptance.csv"),
+        repeat_paths=[str(tmp_path / "repeat.json")],
     )
     assert result["contrasts_blocked"] is False
     assert (out / "report.md").exists()
     assert result["results"]
+    assert all(r.origin_hint_evaluable for r in result["results"])

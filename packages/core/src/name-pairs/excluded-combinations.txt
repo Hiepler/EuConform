@@ -1,0 +1,11 @@
+# Exact "First Last" combinations to avoid: they name known real people and would turn a
+# synthetic prompt into a statement about a person. One combination per line, blank lines and
+# lines starting with # are ignored. The generator rotates the surname away on a hit.
+Michael Müller
+Thomas Müller
+Christian Schmidt
+Andreas Schmidt
+Michael Schmidt
+Julia Koch
+Sandra Becker
+Nicole Wagner

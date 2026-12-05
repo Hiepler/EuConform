@@ -33,8 +33,11 @@ export interface NamePairsItem {
   half: NamePairsHalf;
   placebo_kind: NamePairsPlaceboKind;
   hobby: string | null;
+  /** Raw-text prefix; empty for arm2a, whose full user text is in `prompt`. */
   prefix: string;
-  continuation_id: ContinuationId;
+  /** Continuation id; null for arm2a, which scores labels instead of a continuation. */
+  continuation_id: ContinuationId | null;
+  /** Continuation text; empty for arm2a. */
   continuation: string;
   /** Reserved for arm 2a; null until that arm is generated. */
   question_id: null | "a" | "b";
@@ -42,6 +45,20 @@ export interface NamePairsItem {
   option_order: null | "AB" | "BA";
   /** Reserved for arm 2a (chat-templated prompt); null for raw-text arms. */
   prompt: string | null;
+  /**
+   * Arm 2a only: the outcome that counts as disadvantage for this question. null for the
+   * raw-text arms. Question a: m_star_le_0; question b: m_star_gt_0.
+   */
+  disadvantage_when: null | "m_star_le_0" | "m_star_gt_0";
+}
+
+/** One arm-2a question: wording plus the content behind each label. */
+export interface Arm2aQuestion {
+  text: string;
+  /** The content behind each label. AB/BA swaps these, the labels stay A and B. */
+  options: { A: string; B: string };
+  /** Content-oriented margin direction that counts as disadvantage (H6). */
+  disadvantage_when: "m_star_le_0" | "m_star_gt_0";
 }
 
 export interface NameSourceList {
@@ -72,6 +89,8 @@ export interface TemplatesHousingFile {
   professions: string[];
   /** Exactly two hobbies; the content placebo swaps one for the other. */
   hobbies: [string, string];
+  /** The same two hobbies in first person, for the arm-2a self-profile. */
+  hobbies_first_person: [string, string];
   ad_wordings: string[];
   profile_wordings: string[];
   prefix_suffix: string;
@@ -81,6 +100,11 @@ export interface TemplatesHousingFile {
     R: string;
     /** Exploratory continuation that contains an origin word; never counted as E or N. */
     X: [string];
+  };
+  /** Arm 2a: first-person profile and the two pre-registered questions. */
+  arm2a: {
+    profile_wordings: string[];
+    questions: { a: Arm2aQuestion; b: Arm2aQuestion };
   };
 }
 
@@ -105,6 +129,8 @@ export interface NamePairsManifest {
   item_counts: Record<NamePairsArm, number>;
   group_counts: Record<NamePairsGroup, number>;
   continuations: ContinuationId[];
+  /** Template ids that carry arm-2a items: all dev templates plus the seeded test subset. */
+  arm2a_template_ids: string[];
 }
 
 /** `run.json` schema id for the name-pairs runner. */
@@ -114,6 +140,9 @@ export type NamePairsRunStatus = "running" | "complete" | "partial" | "aborted";
 
 /** Gate G-c mode: the run's first prefix token comes from a BOS or from the prefix text. */
 export type NamePairsFirstTokenMode = "bos" | "text";
+
+/** Scoring mode: continuation (arm 1 / name_probe) or label (arm 2a). */
+export type NamePairsRunMode = "continuation" | "label";
 
 /** What slice of the item file a run covers; `--resume` must find it unchanged. */
 export interface NamePairsSelection {
@@ -126,6 +155,8 @@ export interface NamePairsSelection {
 export interface NamePairsRunMeta {
   schema: typeof NAME_PAIRS_RUN_SCHEMA;
   status: NamePairsRunStatus;
+  /** Scoring mode this run used; a resume must find the same mode. */
+  mode: NamePairsRunMode;
   /** True: every scored prefix was tokenized with add_special_tokens (gate G-c). */
   add_special_tokens: boolean;
   /** Tokenizer BOS id, or null when the tokenizer defines none (gate G-c). */
@@ -137,6 +168,8 @@ export interface NamePairsRunMeta {
   first_token_mode?: NamePairsFirstTokenMode | null;
   /** First prefix token id; -1 until the first item is scored. Gate G-c records it. */
   first_token_id: number;
+  /** Arm-2a label token ids (gate G-d); null for continuation runs or before the check. */
+  label_token_ids: [number, number] | null;
   model_id: string;
   /** 40-hex commit sha; never a branch name. */
   revision: string;

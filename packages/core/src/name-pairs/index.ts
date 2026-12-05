@@ -14,6 +14,7 @@ export {
   deRareCandidateIds,
   generateNamePairs,
   parseDeRareSelection,
+  renderArm2aPrompt,
   renderPrefix,
   validateDeRareSelectionIds,
   type NamePairsGenerateOptions,

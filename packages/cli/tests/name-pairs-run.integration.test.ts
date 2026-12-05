@@ -45,6 +45,7 @@ async function scoreFifty(outDir: string): Promise<number[]> {
   const loaded = await loadModel({ modelId: MODEL_ID, revision, dtype: DTYPE });
   const list = items();
   const identity: NamePairsRunIdentity = {
+    mode: "continuation",
     add_special_tokens: true,
     bos_token_id: resolveBosTokenId(loaded.deps.tokenizer),
     model_id: MODEL_ID,

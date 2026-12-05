@@ -95,6 +95,9 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     recordedThreads,
     score: async (item) => {
       const fields = await scorer.score(item);
+      if (!("logprob_sum" in fields)) {
+        throw new Error(`repeat needs continuation items; ${item.item_id} is a label item.`);
+      }
       return { logprob_sum: fields.logprob_sum, prefix_sha256: fields.prefix_sha256 };
     },
   });

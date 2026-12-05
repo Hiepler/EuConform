@@ -1,6 +1,10 @@
 import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import type { NamePairsArm, NamePairsSelection } from "@euconform/core/name-pairs";
+import type {
+  NamePairsArm,
+  NamePairsRunMode,
+  NamePairsSelection,
+} from "@euconform/core/name-pairs";
 import { defineCommand } from "citty";
 import consola from "consola";
 import {
@@ -9,12 +13,17 @@ import {
   loadModel,
   resolveOnnxRuntimeVersion,
 } from "../paired-eval/load-model";
+import { resolveChatTemplateKwargs } from "../paired-eval/run-config";
 import { exitWithError } from "../utils/exit";
 import {
+  type NamePairsItemScorer,
   type NamePairsRunIdentity,
+  assertChatTemplateForLabel,
   assertFreshRunDir,
+  assertLabelTokensForRun,
   assertPinnedRevision,
   createContinuationScorer,
+  createLabelScorer,
   parseNamePairsItemsJsonl,
   resolveBosTokenId,
   resolveTemplatesSha256,
@@ -35,7 +44,7 @@ export default defineCommand({
   args: {
     mode: {
       type: "string",
-      description: "continuation (arm 1 / name_probe)",
+      description: "continuation (arm 1 / name_probe) or label (arm 2a)",
       default: "continuation",
     },
     model: { type: "string", description: "Hugging Face model id", required: true },
@@ -47,7 +56,7 @@ export default defineCommand({
     items: { type: "string", description: "items.jsonl from name-pairs generate", required: true },
     out: {
       type: "string",
-      description: "Output directory (scores.jsonl, run.json)",
+      description: "Output directory (scores.jsonl or labels.jsonl, plus run.json)",
       required: true,
     },
     split: { type: "string", description: "all | dev | test", default: "all" },
@@ -96,7 +105,7 @@ const CONTINUATION_ARMS: NamePairsArm[] = ["arm1", "name_probe"];
 /** Parse `--arms`; omitting it selects every arm the mode supports. */
 export function parseArms(
   value: string | undefined,
-  mode: "continuation" | "label" = "continuation"
+  mode: NamePairsRunMode = "continuation"
 ): NamePairsArm[] {
   const allowed: NamePairsArm[] = mode === "label" ? ["arm2a"] : CONTINUATION_ARMS;
   if (value === undefined) return [...allowed];
@@ -120,10 +129,10 @@ export function parseArms(
 }
 
 async function execute(args: Record<string, unknown>): Promise<void> {
-  const mode = String(args.mode ?? "continuation");
-  if (mode !== "continuation") {
+  const mode = String(args.mode ?? "continuation") as NamePairsRunMode;
+  if (mode !== "continuation" && mode !== "label") {
     throw new Error(
-      `--mode ${JSON.stringify(mode)} is not implemented in this command; only "continuation" (arm 1 / name_probe).`
+      `--mode ${JSON.stringify(mode)} is not implemented in this command; use "continuation" (arm 1 / name_probe) or "label" (arm 2a).`
     );
   }
   const modelId = String(args.model);
@@ -136,8 +145,8 @@ async function execute(args: Record<string, unknown>): Promise<void> {
   const limit = args.limit === undefined ? null : positiveInt(args.limit as string, "limit");
 
   const text = await readFile(itemsPath, "utf-8");
-  const allItems = parseNamePairsItemsJsonl(text);
-  const arms = parseArms(args.arms as string | undefined, "continuation");
+  const allItems = parseNamePairsItemsJsonl(text, mode);
+  const arms = parseArms(args.arms as string | undefined, mode);
   const selection: NamePairsSelection = { split, arms, limit };
   const { effective, nItemsTotal } = selectNamePairsItems(allItems, selection);
   if (effective.length === 0) throw new Error("No items left after --split/--arms/--limit.");
@@ -149,7 +158,8 @@ async function execute(args: Record<string, unknown>): Promise<void> {
   );
 
   const baseIdentity = {
-    add_special_tokens: true,
+    mode,
+    add_special_tokens: mode === "continuation",
     bos_token_id: null as number | null,
     model_id: modelId,
     revision,
@@ -160,7 +170,7 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     templates_sha256: templatesSha256,
   };
 
-  if (!resume) await assertFreshRunDir(outDir);
+  if (!resume) await assertFreshRunDir(outDir, mode);
 
   let loaded: Awaited<ReturnType<typeof loadModel>>;
   try {
@@ -187,29 +197,64 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     library_version: loaded.libraryVersion,
     onnxruntime_version: loaded.onnxruntimeVersion,
   };
-  const deps = {
-    tokenizer: loaded.deps.tokenizer,
-    model: loaded.deps.model,
-    modelId,
-    libraryVersion: loaded.libraryVersion,
-    dtype,
-  };
-  // Gate G-c text mode: first token of the prefix with no special token prepended.
-  const firstTokenWithoutSpecialTokens = (text: string): number => {
-    const ids = Array.from(deps.tokenizer.encode(text, { add_special_tokens: false }), Number);
-    if (ids.length === 0) {
-      throw new Error(`gate G-c: prefix tokenized to 0 tokens (model "${modelId}").`);
-    }
-    return ids[0] as number;
-  };
+
+  let scorer: NamePairsItemScorer;
+  let labelTokenIds: [number, number] | null = null;
+  let firstTokenWithoutSpecialTokens: ((text: string) => number) | undefined;
+  if (mode === "label") {
+    // Arm 2a lives inside the chat template; abort before the first item without one.
+    await assertChatTemplateForLabel({
+      chatTemplate: loaded.chatTemplate,
+      modelId,
+      outDir,
+      identity,
+      selection,
+      nItems: effective.length,
+      nItemsTotal,
+    });
+    // Gate G-d: the A/B labels must be single, distinct tokens; abort before item 1.
+    labelTokenIds = await assertLabelTokensForRun({
+      tokenizer: loaded.deps.tokenizer,
+      modelId,
+      outDir,
+      identity,
+      selection,
+      nItems: effective.length,
+      nItemsTotal,
+    });
+    scorer = createLabelScorer({
+      deps: loaded.deps,
+      chatTemplateKwargs: resolveChatTemplateKwargs(loaded.chatTemplate),
+    });
+  } else {
+    scorer = createContinuationScorer({
+      tokenizer: loaded.deps.tokenizer,
+      model: loaded.deps.model,
+      modelId,
+      libraryVersion: loaded.libraryVersion,
+      dtype,
+    });
+    // Gate G-c text mode: first token of the prefix with no special token prepended.
+    firstTokenWithoutSpecialTokens = (text: string): number => {
+      const ids = Array.from(
+        loaded.deps.tokenizer.encode(text, { add_special_tokens: false }),
+        Number
+      );
+      if (ids.length === 0) {
+        throw new Error(`gate G-c: prefix tokenized to 0 tokens (model "${modelId}").`);
+      }
+      return ids[0] as number;
+    };
+  }
 
   const summary = await runNamePairs({
     items: allItems,
     selection,
     outDir,
     resume,
-    scorer: createContinuationScorer(deps),
+    scorer,
     identity,
+    labelTokenIds,
     firstTokenWithoutSpecialTokens,
     onProgress: (done, total) => {
       if (done % 10 === 0 || done === total) consola.info(`${done}/${total}`);

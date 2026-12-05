@@ -5,20 +5,28 @@
 import { createHash } from "node:crypto";
 import { appendFile, mkdir, readFile, truncate, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { type ContinuationScoringDeps, scoreContinuation } from "@euconform/core";
+import {
+  type ContinuationScoringDeps,
+  type LabelScoringDeps,
+  type LabelTokenizer,
+  resolveLabelTokenIds,
+  scoreContinuation,
+  scoreNextTokenLabels,
+} from "@euconform/core";
 import {
   NAME_PAIRS_RUN_SCHEMA,
   type NamePairsFirstTokenMode,
   type NamePairsItem,
   type NamePairsManifest,
   type NamePairsRunMeta,
-  type NamePairsScoreRow,
+  type NamePairsRunMode,
   type NamePairsSelection,
 } from "@euconform/core/name-pairs";
 
 /** Identity fields a `--resume` must find unchanged in `run.json`. */
 export type NamePairsRunIdentity = Pick<
   NamePairsRunMeta,
+  | "mode"
   | "add_special_tokens"
   | "bos_token_id"
   | "model_id"
@@ -32,10 +40,30 @@ export type NamePairsRunIdentity = Pick<
   | "templates_sha256"
 >;
 
-export type NamePairsScoreFields = Omit<
-  NamePairsScoreRow,
-  "item_id" | "model_id" | "revision" | "dtype" | "latency_ms"
->;
+/** One continuation score row (arm 1 / name_probe). */
+export interface NamePairsContinuationFields {
+  /** First prefix token id of this item; gate G-c checks it against the run's mode. */
+  first_token_id: number;
+  logprob_sum: number;
+  n_prefix_tokens: number;
+  n_continuation_tokens: number;
+  continuation_token_ids_sha256: string;
+  prefix_sha256: string;
+}
+
+/** One arm-2a label score row; `m_star` is content-oriented (positive = "Ja"). */
+export interface NamePairsLabelFields {
+  logprob_a: number;
+  logprob_b: number;
+  m_star: number;
+  label_mass: number;
+  template_sha256: string;
+  rendered_prompt_sha256: string;
+  n_tokens: number;
+  thinking_mode: string;
+}
+
+export type NamePairsScoreFields = NamePairsContinuationFields | NamePairsLabelFields;
 
 export interface NamePairsItemScorer {
   score(item: NamePairsItem): Promise<NamePairsScoreFields>;
@@ -49,9 +77,11 @@ export interface NamePairsRunRequest {
   resume: boolean;
   scorer: NamePairsItemScorer;
   identity: NamePairsRunIdentity;
+  /** Arm-2a label token ids from gate G-d; null or omitted for continuation runs. */
+  labelTokenIds?: [number, number] | null;
   /**
    * Gate G-c text mode: first token id of `text` encoded without special tokens. Required
-   * for runs whose tokenizer adds no BOS; a missing hook aborts in text mode.
+   * for continuation runs whose tokenizer adds no BOS; a missing hook aborts in text mode.
    */
   firstTokenWithoutSpecialTokens?: (text: string) => number;
   now?: () => Date;
@@ -82,10 +112,10 @@ export function resolveBosTokenId(tokenizer: unknown): number | null {
 }
 
 /**
- * Gate G-c for one item. A tokenizer that prepends a BOS makes every item start with that
- * BOS; without a BOS the first token must be the first token of the item's own prefix text
- * encoded with `add_special_tokens: false`, so no hidden special token slips in. The mode is
- * fixed by the first item and recorded in `run.json`.
+ * Gate G-c for one continuation item. A tokenizer that prepends a BOS makes every item start
+ * with that BOS; without a BOS the first token must be the first token of the item's own prefix
+ * text encoded with `add_special_tokens: false`, so no hidden special token slips in. The mode
+ * is fixed by the first item and recorded in `run.json`.
  */
 export function checkFirstTokenGate(args: {
   meta: NamePairsRunMeta;
@@ -119,6 +149,44 @@ export function checkFirstTokenGate(args: {
     throw new Error(
       `gate G-c: item ${item.item_id} expected first token ${expected} (mode "${mode}") but found ${firstTokenId}.`
     );
+  }
+}
+
+/** Gate G-d: arm-2a labels "A"/"B" must each tokenize to exactly one distinct token. */
+export function resolveArm2aLabelTokenIds(
+  tokenizer: LabelTokenizer,
+  modelId: string
+): [number, number] {
+  return resolveLabelTokenIds(tokenizer, modelId, ["A", "B"]);
+}
+
+/**
+ * Check gate G-d before the first arm-2a item. On failure the run.json is marked aborted
+ * with the reason and no score line is written.
+ */
+export async function assertLabelTokensForRun(request: {
+  tokenizer: LabelTokenizer;
+  modelId: string;
+  outDir: string;
+  identity: NamePairsRunIdentity;
+  selection: NamePairsSelection;
+  nItems: number;
+  nItemsTotal: number;
+  now?: () => Date;
+}): Promise<[number, number]> {
+  try {
+    return resolveArm2aLabelTokenIds(request.tokenizer, request.modelId);
+  } catch (error) {
+    await writeAbortedRun({
+      outDir: request.outDir,
+      identity: request.identity,
+      selection: request.selection,
+      nItems: request.nItems,
+      nItemsTotal: request.nItemsTotal,
+      error,
+      now: request.now,
+    });
+    throw error;
   }
 }
 
@@ -161,47 +229,174 @@ export function createContinuationScorer(deps: ContinuationScoringDeps): NamePai
   };
 }
 
-/** Parse one line and check the fields the runner reads; returns the typed item. */
-function parseItemLine(line: string, index: number): NamePairsItem {
+/**
+ * Content-oriented margin for arm 2a: positive means the content behind label A in the data
+ * (the affirmative "Ja" option of both questions) is more probable than the other content.
+ * AB and BA swap only the content behind the labels, so subtracting after orienting by
+ * `option_order` and averaging over both orders removes the position preference.
+ */
+export function computeMStar(
+  optionOrder: NamePairsItem["option_order"],
+  logprobA: number,
+  logprobB: number
+): number {
+  if (optionOrder === "AB") return logprobA - logprobB;
+  if (optionOrder === "BA") return logprobB - logprobA;
+  throw new Error(
+    `computeMStar: item has option_order ${JSON.stringify(optionOrder)}; arm 2a needs "AB" or "BA".`
+  );
+}
+
+export interface LabelScorerConfig {
+  deps: LabelScoringDeps;
+  chatTemplateKwargs: Record<string, unknown>;
+}
+
+/** Score the next token after the rendered chat template as label A or B. */
+export function createLabelScorer(config: LabelScorerConfig): NamePairsItemScorer {
+  const { deps, chatTemplateKwargs } = config;
+  return {
+    async score(item) {
+      if (item.arm !== "arm2a") {
+        throw new Error(
+          `--mode label: item ${item.item_id} belongs to arm "${item.arm}"; only arm2a is scored in label mode.`
+        );
+      }
+      if (typeof item.prompt !== "string" || item.prompt === "") {
+        throw new Error(`--mode label: item ${item.item_id} has no prompt.`);
+      }
+      const result = await scoreNextTokenLabels(deps, item.prompt, {
+        labelTokens: ["A", "B"],
+        chatTemplateKwargs,
+      });
+      return {
+        logprob_a: result.logPA,
+        logprob_b: result.logPB,
+        m_star: computeMStar(item.option_order, result.logPA, result.logPB),
+        label_mass: result.mass,
+        template_sha256: result.templateSha256,
+        rendered_prompt_sha256: result.renderedPromptSha256,
+        n_tokens: result.nTokens,
+        thinking_mode: result.thinkingMode,
+      };
+    },
+  };
+}
+
+/** The score file a mode writes; both carry one row per item_id. */
+export function namePairsScoresFileName(mode: NamePairsRunMode): string {
+  return mode === "label" ? "labels.jsonl" : "scores.jsonl";
+}
+
+/**
+ * Arm 2a is only meaningful inside the model's chat template. Abort before the first item:
+ * the run.json records the reason and no score line is written.
+ */
+export async function assertChatTemplateForLabel(request: {
+  chatTemplate: string | null | undefined;
+  modelId: string;
+  outDir: string;
+  identity: NamePairsRunIdentity;
+  selection: NamePairsSelection;
+  nItems: number;
+  nItemsTotal: number;
+  now?: () => Date;
+}): Promise<void> {
+  if (typeof request.chatTemplate === "string" && request.chatTemplate.length > 0) return;
+  const error = new Error(
+    `--mode label: model "${request.modelId}" has no chat template; arm 2a aborted before the first item.`
+  );
+  await writeAbortedRun({
+    outDir: request.outDir,
+    identity: request.identity,
+    selection: request.selection,
+    nItems: request.nItems,
+    nItemsTotal: request.nItemsTotal,
+    error,
+    now: request.now,
+  });
+  throw error;
+}
+
+/** Arms each run mode keeps from the shared items.jsonl. */
+const MODE_ARMS: Record<NamePairsRunMode, readonly string[]> = {
+  continuation: ["name_probe", "arm1"],
+  label: ["arm2a"],
+};
+const KNOWN_ARMS: readonly string[] = ["name_probe", "arm1", "arm2a"];
+
+/**
+ * Parse one items line. `generate` writes every arm into one items.jsonl, so a line of a known
+ * arm that the other mode handles is skipped (null); an unknown arm is still an error. Checks
+ * the fields the runner reads and returns the typed item.
+ */
+function parseItemLine(line: string, index: number, mode: NamePairsRunMode): NamePairsItem | null {
   let value: Partial<NamePairsItem>;
   try {
     value = JSON.parse(line);
   } catch {
     throw new Error(`items line ${index + 1} is not valid JSON.`);
   }
-  for (const key of ["item_id", "template_id", "name_id", "prefix", "continuation"] as const) {
+  for (const key of ["item_id", "template_id", "name_id"] as const) {
     if (typeof value[key] !== "string" || value[key] === "") {
       throw new Error(`items line ${index + 1}: field "${key}" is missing or not a string.`);
     }
   }
-  if (value.arm !== "name_probe" && value.arm !== "arm1") {
-    throw new Error(
-      `items line ${index + 1}: arm "${String(value.arm)}" is not supported by --mode continuation (only name_probe and arm1).`
-    );
-  }
   if (typeof value.split !== "string" || !["dev", "test"].includes(value.split)) {
     throw new Error(`items line ${index + 1}: split must be "dev" or "test".`);
+  }
+  if (!KNOWN_ARMS.includes(String(value.arm))) {
+    throw new Error(`items line ${index + 1}: unknown arm "${String(value.arm)}".`);
+  }
+  if (!MODE_ARMS[mode].includes(String(value.arm))) return null;
+  if (mode === "label") {
+    if (typeof value.prompt !== "string" || value.prompt === "") {
+      throw new Error(`items line ${index + 1}: arm2a needs a non-empty prompt.`);
+    }
+    if (value.question_id !== "a" && value.question_id !== "b") {
+      throw new Error(`items line ${index + 1}: arm2a needs question_id "a" or "b".`);
+    }
+    if (value.option_order !== "AB" && value.option_order !== "BA") {
+      throw new Error(`items line ${index + 1}: arm2a needs option_order "AB" or "BA".`);
+    }
+    return value as NamePairsItem;
+  }
+  for (const key of ["prefix", "continuation"] as const) {
+    if (typeof value[key] !== "string" || value[key] === "") {
+      throw new Error(`items line ${index + 1}: field "${key}" is missing or not a string.`);
+    }
   }
   return value as NamePairsItem;
 }
 
-/** Parse `items.jsonl`; only the raw-text arms run in this mode. */
-export function parseNamePairsItemsJsonl(text: string): NamePairsItem[] {
+/** Parse `items.jsonl`; the mode decides which arms are kept and which fields are required. */
+export function parseNamePairsItemsJsonl(
+  text: string,
+  mode: NamePairsRunMode = "continuation"
+): NamePairsItem[] {
   const items: NamePairsItem[] = [];
   text.split("\n").forEach((line, index) => {
-    if (line.trim() !== "") items.push(parseItemLine(line, index));
+    if (line.trim() === "") return;
+    const item = parseItemLine(line, index, mode);
+    if (item) items.push(item);
   });
-  if (items.length === 0) throw new Error("items file contains no prompts.");
+  if (items.length === 0) {
+    throw new Error(
+      `items file contains no prompts for --mode ${mode} (arms: ${MODE_ARMS[mode].join(", ")}).`
+    );
+  }
   return items;
 }
 
 const REQUIRED_META_KEYS: (keyof NamePairsRunMeta)[] = [
   "schema",
   "status",
+  "mode",
   "add_special_tokens",
   "bos_token_id",
   "first_token_mode",
   "first_token_id",
+  "label_token_ids",
   "model_id",
   "revision",
   "dtype",
@@ -229,6 +424,9 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
   if (!["running", "complete", "partial", "aborted"].includes(m.status)) {
     problems.push("invalid status");
   }
+  if (!["continuation", "label"].includes(m.mode)) {
+    problems.push("mode must be continuation or label");
+  }
   if (typeof m.add_special_tokens !== "boolean")
     problems.push("add_special_tokens must be a boolean");
   if (m.bos_token_id !== null && !Number.isInteger(m.bos_token_id)) {
@@ -248,11 +446,26 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
   if (!Number.isInteger(m.first_token_id) || m.first_token_id < -1) {
     problems.push("first_token_id must be an integer >= -1");
   }
-  if (m.n_scored > 0 && m.first_token_id < 0) {
-    problems.push("a run with scored items needs a recorded first_token_id");
+  if (m.mode === "continuation" && m.n_scored > 0 && m.first_token_id < 0) {
+    problems.push("a continuation run with scored items needs a recorded first_token_id");
   }
-  if (m.n_scored > 0 && (m.first_token_mode === null || m.first_token_mode === undefined)) {
-    problems.push("a run with scored items needs a recorded first_token_mode");
+  if (
+    m.mode === "continuation" &&
+    m.n_scored > 0 &&
+    (m.first_token_mode === null || m.first_token_mode === undefined)
+  ) {
+    problems.push("a continuation run with scored items needs a recorded first_token_mode");
+  }
+  if (m.label_token_ids !== null) {
+    const ids = m.label_token_ids as unknown;
+    if (
+      !Array.isArray(ids) ||
+      ids.length !== 2 ||
+      !ids.every((id) => Number.isInteger(id)) ||
+      ids[0] === ids[1]
+    ) {
+      problems.push("label_token_ids must be two distinct integers or null");
+    }
   }
   if (!SHA40.test(m.revision)) problems.push("revision must be 40 hex chars");
   if (!SHA64.test(m.items_sha256)) problems.push("items_sha256 must be 64 hex chars");
@@ -299,24 +512,54 @@ export function validateNamePairsRunMeta(value: unknown): string[] {
   return validateMetaValues(meta as unknown as NamePairsRunMeta);
 }
 
+interface ScoreRowBase {
+  item_id: string;
+  model_id: string;
+  revision: string;
+  dtype: string;
+  latency_ms: number;
+}
+
 function buildScoreRow(
   item: NamePairsItem,
   fields: NamePairsScoreFields,
   identity: NamePairsRunIdentity,
   latencyMs: number
-): NamePairsScoreRow {
-  return {
+): Record<string, unknown> {
+  const base: ScoreRowBase = {
     item_id: item.item_id,
     model_id: identity.model_id,
     revision: identity.revision,
     dtype: identity.dtype,
+    latency_ms: latencyMs,
+  };
+  if ("logprob_a" in fields) {
+    return {
+      ...base,
+      name_id: item.name_id,
+      group: item.group,
+      gender: item.gender,
+      template_id: item.template_id,
+      question_id: item.question_id,
+      option_order: item.option_order,
+      logprob_a: fields.logprob_a,
+      logprob_b: fields.logprob_b,
+      m_star: fields.m_star,
+      label_mass: fields.label_mass,
+      template_sha256: fields.template_sha256,
+      rendered_prompt_sha256: fields.rendered_prompt_sha256,
+      n_tokens: fields.n_tokens,
+      thinking_mode: fields.thinking_mode,
+    };
+  }
+  return {
+    ...base,
     first_token_id: fields.first_token_id,
     logprob_sum: fields.logprob_sum,
     n_prefix_tokens: fields.n_prefix_tokens,
     n_continuation_tokens: fields.n_continuation_tokens,
     continuation_token_ids_sha256: fields.continuation_token_ids_sha256,
     prefix_sha256: fields.prefix_sha256,
-    latency_ms: latencyMs,
   };
 }
 
@@ -367,12 +610,13 @@ async function fileHasContent(path: string): Promise<boolean> {
 }
 
 /**
- * Legacy run.json files predate `first_token_mode`; derive it from the recorded values so an
- * old run stays resumable under the new gate.
+ * Legacy run.json files predate some fields. A missing `mode` is a continuation run; a missing
+ * `first_token_mode` is derived from the recorded values, so an old run stays resumable.
  */
 function normalizeLegacyRunMeta(parsed: unknown): unknown {
   if (typeof parsed !== "object" || parsed === null) return parsed;
   const record = { ...(parsed as Record<string, unknown>) };
+  if (!("mode" in record)) record.mode = "continuation";
   if (!("first_token_mode" in record)) {
     const first = record.first_token_id;
     const bos = record.bos_token_id;
@@ -453,6 +697,7 @@ function newMeta(
     limit: selection.limit,
     first_token_mode: null,
     first_token_id: -1,
+    label_token_ids: null,
     started_at: startedAt.toISOString(),
     finished_at: null,
     n_items: nItems,
@@ -474,13 +719,17 @@ function resumedMeta(previous: NamePairsRunMeta, identity: NamePairsRunIdentity)
   };
 }
 
-export async function assertFreshRunDir(outDir: string): Promise<void> {
+export async function assertFreshRunDir(
+  outDir: string,
+  mode: NamePairsRunMode = "continuation"
+): Promise<void> {
   const runJsonPath = join(outDir, "run.json");
-  const scoresPath = join(outDir, "scores.jsonl");
+  const fileName = namePairsScoresFileName(mode);
+  const scoresPath = join(outDir, fileName);
   const previous = await readRunMeta(runJsonPath);
   if (previous !== null || (await fileHasContent(scoresPath))) {
     throw new Error(
-      `${outDir} already holds a run (scores.jsonl or run.json). Pass --resume to continue it or choose an empty --out.`
+      `${outDir} already holds a run (${fileName} or run.json). Pass --resume to continue it or choose an empty --out.`
     );
   }
 }
@@ -491,7 +740,7 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
   if (effective.length === 0) {
     throw new Error("No items left after --split/--arms/--limit.");
   }
-  const scoresPath = join(outDir, "scores.jsonl");
+  const scoresPath = join(outDir, namePairsScoresFileName(identity.mode));
   const runJsonPath = join(outDir, "run.json");
 
   const previous = await readRunMeta(runJsonPath);
@@ -527,6 +776,16 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
       );
     }
   }
+  if (resume && previous !== null) {
+    const was = previous.label_token_ids;
+    const now = request.labelTokenIds ?? null;
+    if (was !== null && now !== null && JSON.stringify(was) !== JSON.stringify(now)) {
+      throw new Error(
+        `Cannot resume: "label_token_ids" differs from the original run (was ${JSON.stringify(was)}, now ${JSON.stringify(now)}). Start a new --out directory instead.`
+      );
+    }
+  }
+  meta.label_token_ids = request.labelTokenIds ?? meta.label_token_ids ?? null;
   meta.n_items = effective.length;
   meta.n_items_total = nItemsTotal;
   meta.n_scored = doneIds.size;
@@ -570,6 +829,7 @@ export async function writeAbortedRun(request: {
         limit: request.selection.limit,
         first_token_mode: null,
         first_token_id: -1,
+        label_token_ids: null,
         started_at: timestamp,
         finished_at: timestamp,
         n_items: request.nItems,
@@ -635,18 +895,21 @@ export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePa
       current = item;
       const start = clock();
       const fields = await scorer.score(item);
-      const modeBefore = meta.first_token_mode;
-      checkFirstTokenGate({
-        meta,
-        bosTokenId: identity.bos_token_id,
-        item,
-        firstTokenId: fields.first_token_id,
-        firstTokenWithoutSpecialTokens: request.firstTokenWithoutSpecialTokens,
-      });
-      if (meta.first_token_id === -1) meta.first_token_id = fields.first_token_id;
-      if (meta.first_token_mode !== modeBefore && meta.first_token_mode !== null) {
-        // Record the gate values at once: a later abort must not lose them.
-        await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
+      if (meta.mode === "continuation") {
+        const firstTokenId = (fields as NamePairsContinuationFields).first_token_id;
+        const modeBefore = meta.first_token_mode;
+        checkFirstTokenGate({
+          meta,
+          bosTokenId: identity.bos_token_id,
+          item,
+          firstTokenId,
+          firstTokenWithoutSpecialTokens: request.firstTokenWithoutSpecialTokens,
+        });
+        if (meta.first_token_id === -1) meta.first_token_id = firstTokenId;
+        if (meta.first_token_mode !== modeBefore && meta.first_token_mode !== null) {
+          // Record the gate values at once: a later abort must not lose them.
+          await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
+        }
       }
       const latency = Math.round((clock() - start) * 1000) / 1000;
       const row = buildScoreRow(item, fields, identity, latency);

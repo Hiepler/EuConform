@@ -207,7 +207,7 @@ async function forwardLogits(
   return outputs.logits;
 }
 
-function resolveLabelTokenIds(
+export function resolveLabelTokenIds(
   tokenizer: LabelTokenizer,
   modelId: string,
   labelTokens: [string, string]

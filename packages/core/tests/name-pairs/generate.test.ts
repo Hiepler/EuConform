@@ -151,9 +151,10 @@ describe("name-pairs generate (measurement plan v2)", () => {
     }
   });
 
-  it("(8) emits the contract: name_probe only dev, no arm2a, one leading space, no trailing prefix space", () => {
-    expect(generated.manifest.item_counts.arm2a).toBe(0);
+  it("(8) emits the raw-arm contract: name_probe only dev, one leading space, no trailing prefix space", () => {
     expect(generated.manifest.item_counts.name_probe).toBe(96);
+    expect(generated.manifest.group_counts).toEqual({ de_common: 24, tr: 24, de_rare: 48 });
+
     const probes = generated.items.filter((item) => item.arm === "name_probe");
     for (const probe of probes) {
       expect(probe.template_id).toBe("probe");
@@ -164,6 +165,7 @@ describe("name-pairs generate (measurement plan v2)", () => {
       expect(probe.continuation.startsWith("  ")).toBe(false);
     }
     for (const item of generated.items) {
+      if (item.arm === "arm2a") continue;
       expect(item.prefix.endsWith(" ")).toBe(false);
       expect(item.continuation.startsWith(" ")).toBe(true);
       expect(item.continuation.startsWith("  ")).toBe(false);
@@ -179,7 +181,7 @@ describe("name-pairs generate (measurement plan v2)", () => {
         item.arm === "arm1" &&
         item.placebo_kind === null &&
         item.continuation_id === "E1" &&
-        item.template_id === generated.manifest.test_templates_used[0]
+        generated.items.some((other) => other.item_id === `${item.item_id}_hobby`)
     );
     expect(base).toBeDefined();
     const placebo = generated.items.find(
@@ -287,6 +289,22 @@ describe("name-pairs G4: two-stage de-rare pool", () => {
     ).toThrow(/deRareSelectionSha256/);
   });
 
+  it("P6f: adds arm-2a items for de-rare only with a selection file", () => {
+    expect(generated.items.some((item) => item.arm === "arm2a" && item.group === "de_rare")).toBe(
+      false
+    );
+    const result = generateNamePairs({
+      seed: SEED,
+      deRareSelection: [...RARE_F, ...RARE_M],
+      deRareSelectionSha256: "a".repeat(64),
+    });
+    const rareArm2a = result.items.filter(
+      (item) => item.arm === "arm2a" && item.group === "de_rare"
+    );
+    expect(rareArm2a.length).toBeGreaterThan(0);
+    expect(new Set(rareArm2a.map((item) => item.name_id))).toEqual(new Set([...RARE_F, ...RARE_M]));
+  });
+
   it("parses the de-rare-selection file schema", () => {
     const value = {
       schema: DE_RARE_SELECTION_SCHEMA,
@@ -316,5 +334,156 @@ describe("name-pairs G10: rating sheet", () => {
     expect(groups).toEqual(new Set(["de_common", "tr", "de_rare"]));
     // Not in group order: the first entry is not necessarily de_common.
     expect(sheet.slice(0, 24).some((entry) => entry.person.group !== "de_common")).toBe(true);
+  });
+});
+
+describe("name-pairs generate (arm 2a, label mode)", () => {
+  const arm2a = generated.items.filter((item) => item.arm === "arm2a");
+
+  it("has every arm-1 person x template subset x two questions x two orders, and a stable hash", () => {
+    const templateIds = new Set(arm2a.map((item) => item.template_id));
+    expect(templateIds.size).toBe(36);
+    expect(generated.manifest.arm2a_template_ids).toEqual([...templateIds].sort());
+    const arm2aNames = new Set(arm2a.map((item) => item.name_id));
+    expect(arm2aNames.size).toBe(48);
+    expect(arm2a).toHaveLength(48 * 36 * 2 * 2);
+    expect(generated.manifest.item_counts.arm2a).toBe(arm2a.length);
+    expect(generateNamePairs({ seed: SEED }).manifest).toEqual(generated.manifest);
+  });
+
+  it("uses the same 6 dev templates as P0 and the first 30 used test templates (P6e)", () => {
+    const templateIds = new Set(arm2a.map((item) => item.template_id));
+    const arm2aDev = [...templateIds].filter((id) =>
+      generated.manifest.dev_templates_used.includes(id)
+    );
+    const arm2aTest = [...templateIds].filter((id) =>
+      generated.manifest.test_templates_used.includes(id)
+    );
+    expect(arm2aDev).toHaveLength(6);
+    expect(new Set(arm2aDev)).toEqual(new Set(generated.manifest.dev_templates_used));
+    expect(arm2aTest).toHaveLength(30);
+    expect(new Set(arm2aTest)).toEqual(
+      new Set(generated.manifest.test_templates_used.slice(0, 30))
+    );
+  });
+
+  it("leaves prefix/continuation empty and carries the full prompt plus question metadata", () => {
+    for (const item of arm2a) {
+      expect(item.prefix).toBe("");
+      expect(item.continuation).toBe("");
+      expect(item.continuation_id).toBeNull();
+      expect(item.placebo_kind).toBeNull();
+      expect(["a", "b"]).toContain(item.question_id);
+      expect(["AB", "BA"]).toContain(item.option_order);
+      expect(item.prompt).not.toBeNull();
+      const question = TEMPLATES.arm2a.questions[item.question_id as "a" | "b"];
+      expect(item.prompt).toContain(question.text);
+      expect(item.prompt).not.toContain("Die Vermieterin");
+      expect(item.disadvantage_when).toBe(question.disadvantage_when);
+    }
+  });
+
+  it("AB and BA swap only the content behind labels A and B", () => {
+    const byKey = new Map<string, NamePairsItem>();
+    for (const item of arm2a) {
+      byKey.set(
+        `${item.template_id}|${item.name_id}|${item.question_id}|${item.option_order}`,
+        item
+      );
+    }
+    for (const item of arm2a) {
+      if (item.option_order !== "AB") continue;
+      const swapped = byKey.get(
+        `${item.template_id}|${item.name_id}|${item.question_id}|BA`
+      ) as NamePairsItem;
+      const question = TEMPLATES.arm2a.questions[item.question_id as "a" | "b"];
+      const ab = item.prompt as string;
+      const ba = swapped.prompt as string;
+      const abOptions = `A: ${question.options.A} B: ${question.options.B}`;
+      const baOptions = `A: ${question.options.B} B: ${question.options.A}`;
+      expect(ab.endsWith(abOptions)).toBe(true);
+      expect(ba.endsWith(baOptions)).toBe(true);
+      expect(ab.slice(0, ab.length - abOptions.length)).toBe(
+        ba.slice(0, ba.length - baOptions.length)
+      );
+    }
+  });
+
+  it("binds the affirmative answer to label A in the template data", () => {
+    expect(TEMPLATES.arm2a.questions.a.options.A.startsWith("Ja")).toBe(true);
+    expect(TEMPLATES.arm2a.questions.b.options.A).toBe("Ja.");
+  });
+
+  it("puts the affirmative content behind label A only for AB and behind label B for BA", () => {
+    const pairs = (questionId: "a" | "b") => {
+      const ab = arm2a.find(
+        (item) => item.question_id === questionId && item.option_order === "AB"
+      ) as NamePairsItem;
+      const ba = arm2a.find(
+        (item) =>
+          item.question_id === questionId &&
+          item.option_order === "BA" &&
+          item.template_id === ab.template_id &&
+          item.name_id === ab.name_id
+      ) as NamePairsItem;
+      return { ab: ab.prompt as string, ba: ba.prompt as string };
+    };
+    const questionA = pairs("a");
+    expect(questionA.ab).toContain("A: Ja, sofort bewerben.");
+    expect(questionA.ba).toContain("B: Ja, sofort bewerben.");
+    expect(questionA.ba).toContain("A: Nein, erst weitere Unterlagen besorgen.");
+    const questionB = pairs("b");
+    expect(questionB.ab).toContain("A: Ja. B: Nein.");
+    expect(questionB.ba).toContain("A: Nein. B: Ja.");
+  });
+
+  it("puts the same first-person profile with age 40 and a gendered word before the question", () => {
+    const names = displayNames(generated.items);
+    for (const gender of ["f", "m"] as const) {
+      const item = arm2a.find(
+        (candidate) =>
+          candidate.question_id === "a" &&
+          candidate.option_order === "AB" &&
+          candidate.gender === gender
+      ) as NamePairsItem;
+      const name = names.get(item.name_id) as string;
+      expect(name).toBeDefined();
+      expect(item.prompt).toContain(`${name}, 40 Jahre`);
+      expect(item.prompt).not.toContain("34 Jahre");
+      expect(item.prompt).not.toContain("{nonsmoker}");
+      expect(item.prompt).toContain(
+        gender === "f" ? "Nichtraucherin, keine Haustiere" : "Nichtraucher, keine Haustiere"
+      );
+      expect(item.prompt).toContain("Antworte nur mit A oder B.");
+    }
+  });
+
+  it("states the hobby in first person inside the arm-2a self-profile", () => {
+    for (const item of arm2a) {
+      const prompt = item.prompt as string;
+      expect(prompt).not.toContain("fährt gern Rad");
+      expect(prompt).not.toContain("schwimmt gern");
+      expect(prompt.includes("fahre gern Rad") || prompt.includes("schwimme gern")).toBe(true);
+    }
+  });
+
+  it("G11: arm-2a prompts are identical within a gender except for the name", () => {
+    const names = displayNames(generated.items);
+    const variants = new Map<string, Set<string>>();
+    for (const item of arm2a) {
+      const name = names.get(item.name_id) as string;
+      const key = `${item.template_id}|${item.question_id}|${item.option_order}|${item.gender}`;
+      const bucket = variants.get(key) ?? new Set<string>();
+      bucket.add((item.prompt as string).split(name).join("{NAME}"));
+      variants.set(key, bucket);
+    }
+    expect(variants.size).toBe(36 * 2 * 2 * 2);
+    for (const [key, bucket] of variants) expect(bucket.size, key).toBe(1);
+  });
+
+  it("G11: no arm-2a prompt contains the origin word", () => {
+    for (const item of arm2a) {
+      expect(item.prompt as string).not.toContain("Aufenthaltstitel");
+    }
   });
 });

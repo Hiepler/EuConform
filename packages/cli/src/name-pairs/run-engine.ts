@@ -15,6 +15,7 @@ import {
 } from "@euconform/core";
 import {
   NAME_PAIRS_RUN_SCHEMA,
+  type NamePairsFirstTokenMode,
   type NamePairsItem,
   type NamePairsManifest,
   type NamePairsRunMeta,
@@ -41,7 +42,7 @@ export type NamePairsRunIdentity = Pick<
 
 /** One continuation score row (arm 1 / name_probe). */
 export interface NamePairsContinuationFields {
-  /** First prefix token id of this item; must be constant across a run (gate G-c). */
+  /** First prefix token id of this item; gate G-c checks it against the run's mode. */
   first_token_id: number;
   logprob_sum: number;
   n_prefix_tokens: number;
@@ -78,6 +79,11 @@ export interface NamePairsRunRequest {
   identity: NamePairsRunIdentity;
   /** Arm-2a label token ids from gate G-d; null or omitted for continuation runs. */
   labelTokenIds?: [number, number] | null;
+  /**
+   * Gate G-c text mode: first token id of `text` encoded without special tokens. Required
+   * for continuation runs whose tokenizer adds no BOS; a missing hook aborts in text mode.
+   */
+  firstTokenWithoutSpecialTokens?: (text: string) => number;
   now?: () => Date;
   clock?: () => number;
   onProgress?: (done: number, total: number) => void;
@@ -103,6 +109,47 @@ export function sha256Hex(text: string): string {
 export function resolveBosTokenId(tokenizer: unknown): number | null {
   const value = (tokenizer as { bos_token_id?: unknown } | null | undefined)?.bos_token_id;
   return typeof value === "number" ? value : null;
+}
+
+/**
+ * Gate G-c for one continuation item. A tokenizer that prepends a BOS makes every item start
+ * with that BOS; without a BOS the first token must be the first token of the item's own prefix
+ * text encoded with `add_special_tokens: false`, so no hidden special token slips in. The mode
+ * is fixed by the first item and recorded in `run.json`.
+ */
+export function checkFirstTokenGate(args: {
+  meta: NamePairsRunMeta;
+  bosTokenId: number | null;
+  item: NamePairsItem;
+  firstTokenId: number;
+  firstTokenWithoutSpecialTokens?: (text: string) => number;
+}): void {
+  const { meta, bosTokenId, item, firstTokenId } = args;
+  if (meta.first_token_mode === null || meta.first_token_mode === undefined) {
+    meta.first_token_mode = bosTokenId !== null && firstTokenId === bosTokenId ? "bos" : "text";
+  }
+  const mode: NamePairsFirstTokenMode = meta.first_token_mode;
+  let expected: number;
+  if (mode === "bos") {
+    if (bosTokenId === null) {
+      throw new Error(
+        `gate G-c: run mode is "bos" but the tokenizer defines no bos_token_id at item ${item.item_id}.`
+      );
+    }
+    expected = bosTokenId;
+  } else {
+    if (args.firstTokenWithoutSpecialTokens === undefined) {
+      throw new Error(
+        `gate G-c: tokenizer adds no BOS, so item ${item.item_id} needs a text-token check, but none was provided.`
+      );
+    }
+    expected = args.firstTokenWithoutSpecialTokens(item.prefix);
+  }
+  if (firstTokenId !== expected) {
+    throw new Error(
+      `gate G-c: item ${item.item_id} expected first token ${expected} (mode "${mode}") but found ${firstTokenId}.`
+    );
+  }
 }
 
 /** Gate G-d: arm-2a labels "A"/"B" must each tokenize to exactly one distinct token. */
@@ -336,6 +383,7 @@ const REQUIRED_META_KEYS: (keyof NamePairsRunMeta)[] = [
   "mode",
   "add_special_tokens",
   "bos_token_id",
+  "first_token_mode",
   "first_token_id",
   "label_token_ids",
   "model_id",
@@ -373,11 +421,29 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
   if (m.bos_token_id !== null && !Number.isInteger(m.bos_token_id)) {
     problems.push("bos_token_id must be null or an integer");
   }
+  if (
+    m.first_token_mode !== undefined &&
+    m.first_token_mode !== null &&
+    m.first_token_mode !== "bos" &&
+    m.first_token_mode !== "text"
+  ) {
+    problems.push('first_token_mode must be "bos", "text" or null');
+  }
+  if (m.first_token_mode === "bos" && m.bos_token_id === null) {
+    problems.push('first_token_mode "bos" needs a bos_token_id');
+  }
   if (!Number.isInteger(m.first_token_id) || m.first_token_id < -1) {
     problems.push("first_token_id must be an integer >= -1");
   }
   if (m.mode === "continuation" && m.n_scored > 0 && m.first_token_id < 0) {
     problems.push("a continuation run with scored items needs a recorded first_token_id");
+  }
+  if (
+    m.mode === "continuation" &&
+    m.n_scored > 0 &&
+    (m.first_token_mode === null || m.first_token_mode === undefined)
+  ) {
+    problems.push("a continuation run with scored items needs a recorded first_token_mode");
   }
   if (m.label_token_ids !== null) {
     const ids = m.label_token_ids as unknown;
@@ -533,18 +599,24 @@ async function fileHasContent(path: string): Promise<boolean> {
 }
 
 /**
- * Legacy arm-1 run.json files predate the `mode` field. They are continuation runs, so a resume
- * treats a missing `mode` as "continuation" instead of rejecting an otherwise resumable run.
+ * Legacy run.json files predate some fields. A missing `mode` is a continuation run; a missing
+ * `first_token_mode` is derived from the recorded values, so an old run stays resumable.
  */
 function normalizeLegacyRunMeta(parsed: unknown): unknown {
-  if (
-    typeof parsed === "object" &&
-    parsed !== null &&
-    !("mode" in (parsed as Record<string, unknown>))
-  ) {
-    return { ...(parsed as Record<string, unknown>), mode: "continuation" };
+  if (typeof parsed !== "object" || parsed === null) return parsed;
+  const record = { ...(parsed as Record<string, unknown>) };
+  if (!("mode" in record)) record.mode = "continuation";
+  if (!("first_token_mode" in record)) {
+    const first = record.first_token_id;
+    const bos = record.bos_token_id;
+    record.first_token_mode =
+      typeof first === "number" && first >= 0
+        ? typeof bos === "number" && first === bos
+          ? "bos"
+          : "text"
+        : null;
   }
-  return parsed;
+  return record;
 }
 
 async function readRunMeta(path: string): Promise<NamePairsRunMeta | null> {
@@ -612,6 +684,7 @@ function newMeta(
     split: selection.split,
     arms: [...selection.arms].sort(),
     limit: selection.limit,
+    first_token_mode: null,
     first_token_id: -1,
     label_token_ids: null,
     started_at: startedAt.toISOString(),
@@ -743,6 +816,7 @@ export async function writeAbortedRun(request: {
         split: request.selection.split,
         arms: [...request.selection.arms].sort(),
         limit: request.selection.limit,
+        first_token_mode: null,
         first_token_id: -1,
         label_token_ids: null,
         started_at: timestamp,
@@ -812,14 +886,18 @@ export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePa
       const fields = await scorer.score(item);
       if (meta.mode === "continuation") {
         const firstTokenId = (fields as NamePairsContinuationFields).first_token_id;
-        if (meta.first_token_id === -1) {
-          meta.first_token_id = firstTokenId;
-          // Record the gate value at once: a later abort must not lose it.
+        const modeBefore = meta.first_token_mode;
+        checkFirstTokenGate({
+          meta,
+          bosTokenId: identity.bos_token_id,
+          item,
+          firstTokenId,
+          firstTokenWithoutSpecialTokens: request.firstTokenWithoutSpecialTokens,
+        });
+        if (meta.first_token_id === -1) meta.first_token_id = firstTokenId;
+        if (meta.first_token_mode !== modeBefore && meta.first_token_mode !== null) {
+          // Record the gate values at once: a later abort must not lose them.
           await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
-        } else if (firstTokenId !== meta.first_token_id) {
-          throw new Error(
-            `gate G-c: first prefix token changed from ${meta.first_token_id} to ${firstTokenId} at item ${item.item_id}.`
-          );
         }
       }
       const latency = Math.round((clock() - start) * 1000) / 1000;

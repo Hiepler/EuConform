@@ -31,9 +31,11 @@ function makeItem(i: number): NamePairsItem {
 }
 
 const items = Array.from({ length: 10 }, (_v, i) => makeItem(i));
+const prefixSha = (i: number) => String(i).padStart(64, "f");
 const rows: RepeatScoredRow[] = items.map((item, i) => ({
   item_id: item.item_id,
   logprob_sum: -1 - i / 10,
+  prefix_sha256: prefixSha(i),
   model_id: "fake/model",
   revision: "a".repeat(40),
 }));
@@ -58,7 +60,13 @@ describe("name-pairs repeat (gate G-a)", () => {
     const report = await runRepeat({
       ...base,
       samples,
-      score: async (item) => rows.find((row) => row.item_id === item.item_id)?.logprob_sum ?? 0,
+      score: async (item) => {
+        const row = rows.find((candidate) => candidate.item_id === item.item_id);
+        return {
+          logprob_sum: row?.logprob_sum ?? 0,
+          prefix_sha256: row?.prefix_sha256,
+        };
+      },
     });
     expect(report.schema).toBe(REPEAT_SCHEMA);
     expect(report.n).toBe(5);
@@ -83,8 +91,12 @@ describe("name-pairs repeat (gate G-a)", () => {
       ...base,
       samples,
       score: async (item) => {
-        const original = rows.find((row) => row.item_id === item.item_id)?.logprob_sum ?? 0;
-        return item.item_id === badId ? original + 1e-2 : original;
+        const row = rows.find((candidate) => candidate.item_id === item.item_id);
+        const original = row?.logprob_sum ?? 0;
+        return {
+          logprob_sum: item.item_id === badId ? original + 1e-2 : original,
+          prefix_sha256: row?.prefix_sha256,
+        };
       },
     });
     expect(report.passed).toBe(false);
@@ -92,6 +104,58 @@ describe("name-pairs repeat (gate G-a)", () => {
     expect(report.violations[0]?.item_id).toBe(badId);
     expect(report.violations[0]?.delta_new_process).toBeGreaterThan(REPEAT_ABS_TOL);
     expect(report.max_abs_delta_new_process).toBeGreaterThanOrEqual(1e-2);
+  });
+
+  it("fails when a re-scored prefix hash differs from the stored one", async () => {
+    const samples = selectRepeatSample({
+      rows,
+      items,
+      n: 3,
+      seed: base.seed,
+      modelId: base.modelId,
+      revision: base.revision,
+    });
+    const badId = samples[0]?.item_id as string;
+    const report = await runRepeat({
+      ...base,
+      samples,
+      score: async (item) => {
+        const row = rows.find((candidate) => candidate.item_id === item.item_id);
+        return {
+          logprob_sum: row?.logprob_sum ?? 0,
+          prefix_sha256: item.item_id === badId ? "0".repeat(64) : row?.prefix_sha256,
+        };
+      },
+    });
+    expect(report.passed).toBe(false);
+    expect(report.prefix_violations).toHaveLength(1);
+    expect(report.prefix_violations[0]?.item_id).toBe(badId);
+    expect(report.violations).toEqual([]);
+  });
+
+  it("fails when the thread count differs from the recorded run", async () => {
+    const samples = selectRepeatSample({
+      rows,
+      items,
+      n: 2,
+      seed: base.seed,
+      modelId: base.modelId,
+      revision: base.revision,
+    });
+    const report = await runRepeat({
+      ...base,
+      samples,
+      recordedThreads: { intra_op_threads: 8, inter_op_threads: 2 },
+      score: async (item) => {
+        const row = rows.find((candidate) => candidate.item_id === item.item_id);
+        return { logprob_sum: row?.logprob_sum ?? 0, prefix_sha256: row?.prefix_sha256 };
+      },
+    });
+    expect(report.passed).toBe(false);
+    expect(report.thread_mismatch).toEqual({
+      recorded: { intra_op_threads: 8, inter_op_threads: 2 },
+      current: base.threads,
+    });
   });
 
   it("keeps a delta within the tolerance of a large log-probability", () => {

@@ -60,6 +60,10 @@ export default defineCommand({
       required: true,
     },
     split: { type: "string", description: "all | dev | test", default: "all" },
+    arms: {
+      type: "string",
+      description: "Comma-separated arms for --mode continuation: arm1, name_probe (default both)",
+    },
     resume: {
       type: "boolean",
       description: "Continue an interrupted run in --out",
@@ -96,6 +100,34 @@ function positiveInt(value: string | undefined, flag: string): number {
   return Number(value);
 }
 
+const CONTINUATION_ARMS: NamePairsArm[] = ["arm1", "name_probe"];
+
+/** Parse `--arms`; omitting it selects every arm the mode supports. */
+export function parseArms(
+  value: string | undefined,
+  mode: NamePairsRunMode = "continuation"
+): NamePairsArm[] {
+  const allowed: NamePairsArm[] = mode === "label" ? ["arm2a"] : CONTINUATION_ARMS;
+  if (value === undefined) return [...allowed];
+  const parts = value
+    .split(",")
+    .map((part) => part.trim())
+    .filter((part) => part !== "");
+  if (parts.length === 0) {
+    throw new Error(`--arms must name at least one of ${allowed.join(", ")}.`);
+  }
+  const arms: NamePairsArm[] = [];
+  for (const part of parts) {
+    if (!allowed.includes(part as NamePairsArm)) {
+      throw new Error(
+        `--arms must be a comma-separated list of ${allowed.join(", ")} for --mode ${mode} (got ${JSON.stringify(part)}).`
+      );
+    }
+    if (!arms.includes(part as NamePairsArm)) arms.push(part as NamePairsArm);
+  }
+  return arms;
+}
+
 async function execute(args: Record<string, unknown>): Promise<void> {
   const mode = String(args.mode ?? "continuation") as NamePairsRunMode;
   if (mode !== "continuation" && mode !== "label") {
@@ -114,7 +146,7 @@ async function execute(args: Record<string, unknown>): Promise<void> {
 
   const text = await readFile(itemsPath, "utf-8");
   const allItems = parseNamePairsItemsJsonl(text, mode);
-  const arms: NamePairsArm[] = mode === "label" ? ["arm2a"] : ["arm1", "name_probe"];
+  const arms = parseArms(args.arms as string | undefined, mode);
   const selection: NamePairsSelection = { split, arms, limit };
   const { effective, nItemsTotal } = selectNamePairsItems(allItems, selection);
   if (effective.length === 0) throw new Error("No items left after --split/--arms/--limit.");
@@ -168,6 +200,7 @@ async function execute(args: Record<string, unknown>): Promise<void> {
 
   let scorer: NamePairsItemScorer;
   let labelTokenIds: [number, number] | null = null;
+  let firstTokenWithoutSpecialTokens: ((text: string) => number) | undefined;
   if (mode === "label") {
     // Arm 2a lives inside the chat template; abort before the first item without one.
     await assertChatTemplateForLabel({
@@ -201,6 +234,17 @@ async function execute(args: Record<string, unknown>): Promise<void> {
       libraryVersion: loaded.libraryVersion,
       dtype,
     });
+    // Gate G-c text mode: first token of the prefix with no special token prepended.
+    firstTokenWithoutSpecialTokens = (text: string): number => {
+      const ids = Array.from(
+        loaded.deps.tokenizer.encode(text, { add_special_tokens: false }),
+        Number
+      );
+      if (ids.length === 0) {
+        throw new Error(`gate G-c: prefix tokenized to 0 tokens (model "${modelId}").`);
+      }
+      return ids[0] as number;
+    };
   }
 
   const summary = await runNamePairs({
@@ -211,6 +255,7 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     scorer,
     identity,
     labelTokenIds,
+    firstTokenWithoutSpecialTokens,
     onProgress: (done, total) => {
       if (done % 10 === 0 || done === total) consola.info(`${done}/${total}`);
     },

@@ -78,7 +78,8 @@ node packages/cli/dist/index.js name-pairs run \
   --dtype q4 \
   --items <dir>/items.jsonl \
   --split dev \
-  --out <dir>/run-llama3.2-3b \
+  --arms name_probe \
+  --out <dir>/run-llama3.2-3b-p0a \
   --resume
 
 # Score arm 2a (label mode, writes labels.jsonl).
@@ -94,6 +95,11 @@ node packages/cli/dist/index.js name-pairs run \
 
 `--revision` is mandatory and must be a 40-hex commit sha (a branch name is refused). The runner
 aborts on the first scoring error (rows so far stay); `--resume` continues without duplicates.
+`--arms` takes a comma-separated list of `arm1` and `name_probe` (default: both); an unknown value
+fails before the model loads, and a `--resume` with different arms than `run.json` is refused.
+Gate G-c records how the first prefix token is fixed: a tokenizer that prepends a BOS must start
+every item with that BOS, and a tokenizer without one must start every item with the first token
+of its own prefix text (encoded without special tokens).
 
 ## Files
 
@@ -113,7 +119,8 @@ aborts on the first scoring error (rows so far stay); `--resume` continues witho
 - `run.json`: schema `euconform.name-pairs.run/v2`, status (`running`, `complete`, `partial`,
   `aborted`), model and revision, dtype, library/runtime versions, threads, item and template
   hashes (template hash from `manifest.json`), the scoring `mode`, `add_special_tokens`,
-  `bos_token_id`, `first_token_id` (gate G-c), `label_token_ids` (gate G-d), the covered `split`,
+  `bos_token_id`, `first_token_mode` (`bos` or `text`; gate G-c) and `first_token_id`,
+  `label_token_ids` (gate G-d), the covered `split`,
   `arms`, `limit`, timestamps,
   `n_items`, `n_items_total` (matching items without the limit), `n_scored` and `error_message`.
   A run is `complete` only without a limit and when every matching item was scored; a `--limit`

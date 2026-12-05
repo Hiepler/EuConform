@@ -1,22 +1,18 @@
 # Run guide (macOS): P0 for the housing name-pairs experiment
 
 Short copy-paste guide for the first real run of the name-pairs instrument (arm 1 and
-`name_probe`) on one Mac. Nothing in here merges a pull request and no result is published.
-
-The instrument and its contracts are described in [`../name-pairs.md`](../name-pairs.md).
-The measurement plan (section 2 material, 3 hypotheses, 8 proof boundary) is the reference for
-what P0 is allowed to decide.
+`name_probe`) on one Mac. Nothing here merges a pull request and no result is published.
+The instrument and its contracts are in [`../name-pairs.md`](../name-pairs.md); the
+measurement plan (material, hypotheses, proof boundary) is the reference for P0.
 
 ## Assumptions
 
 - **A1** Apple Silicon Mac, macOS 14+, on mains power, lid open.
-- **A2** At least 16 GB RAM. The six dev-split runs at q4 download about 24 GB of weights.
+- **A2** At least 16 GB RAM; the six dev-split runs at q4 download about 24 GB of weights.
 - **A3** At least 40 GB free disk in total (models plus repo and data).
 - **A4** `git` can push to `Hiepler/EuConform` without a prompt.
-- **A5** Time per forward pass is 0.5–2 s (estimate, never measured). P0 measures the median;
-  if it is above 2 s per prompt, the pre-registered cut (40 test templates, arm 2a to 20)
-  applies.
-
+- **A5** Time per forward pass is 0.5–2 s (estimate). P0 measures the median; above 2 s per
+  prompt the pre-registered cut (40 test templates, arm 2a to 20) applies.
 ## Step 0: setup
 
 ```bash
@@ -40,7 +36,7 @@ RUN_MODEL_TESTS=1 pnpm --filter @euconform/cli exec vitest run tests/name-pairs-
 RUN_MODEL_TESTS=1 pnpm --filter @euconform/core exec vitest run tests/inference/continuation-scoring.integration.test.ts
 ```
 
-**Success:** both calls end with `1 passed`. A failure here means the repeat tolerance
+**Success:** both calls end with `1 passed`. A failure means the repeat tolerance
 (|ΔlogP| ≤ 1e-5 relative) does not hold; stop and send the output to the pool.
 
 ## Step 2: P0 on the dev split, one unattended command
@@ -50,10 +46,10 @@ cd ~/EuConform
 caffeinate -i bash scripts/name-pairs/run-dev.sh 2>&1 | tee -a ~/euconform-name-pairs-dev.log
 ```
 
-The script generates `items.jsonl` once (seeded, deterministic), then scores the **dev split**
-plus `name_probe` with all six models from the measurement plan, at q4, with pinned
-revisions, one after the other. Progress is printed every 10 items. Re-running continues
-interrupted runs with `--resume`; finished runs are skipped.
+The script reuses `items.jsonl` only if it matches `manifest.json` and the current templates,
+otherwise it regenerates. It then scores the **dev split** plus `name_probe` with all six
+models from the measurement plan, at q4, with pinned revisions, one after the other. Progress
+is printed every 10 items; re-running continues interrupted runs with `--resume`.
 
 **Success:** the last line is `NAME-PAIRS DEV DONE`.
 
@@ -73,8 +69,8 @@ approved by the experiment designer before the pre-registration commit.
 |---|---|---|
 | terminal closed, sleep, power cut | run interrupted | run the same command again; it resumes |
 | `--revision is required` | missing/incorrect pin | use the 40-hex revision from the script |
-| `Cannot resume: "…" differs` | model, dtype, threads or file hash changed | do not delete directories; report to the pool |
-| model load error, `ENOSPC`, killed process | RAM or disk too small | free space or report; run again after fixing |
+| `Cannot resume: "…" differs` | model, dtype, threads, files or selection changed | do not delete directories; report to the pool |
+| model load error, `ENOSPC`, killed process | RAM or disk too small | `run.json` is `aborted`; free space or report, then rerun |
 | `items line … is not valid JSON` | corrupt item file | regenerate the item set from the same seed |
 
 Do not edit anything under the run output directory; those files are the raw evidence.

@@ -309,8 +309,7 @@ function assertUniqueIds(items: NamePairsItem[]): void {
 
 function assertResumable(previous: NamePairsRunMeta, identity: NamePairsRunIdentity): void {
   for (const key of Object.keys(identity) as (keyof NamePairsRunIdentity)[]) {
-    // A load failure records "unknown" for the runtime versions; retrying with the real
-    // versions must still resume the same (empty) run.
+    // "unknown" versions come from a load-failure abort; retry may resume.
     if (previous[key] === "unknown") continue;
     if (JSON.stringify(previous[key]) !== JSON.stringify(identity[key])) {
       throw new Error(
@@ -360,7 +359,6 @@ function newMeta(
   };
 }
 
-/** Refuse a fresh run before any model work when `--out` is not empty. */
 export async function assertFreshRunDir(outDir: string): Promise<void> {
   const runJsonPath = join(outDir, "run.json");
   const scoresPath = join(outDir, "scores.jsonl");
@@ -424,10 +422,7 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
   return { meta, doneIds, scoresPath, runJsonPath, effective };
 }
 
-/**
- * Write an aborted `run.json` for a failure that happens before scoring (e.g. model load).
- * Preserves `started_at`/`n_scored` of a previous run when resuming.
- */
+/** Write an aborted `run.json` for a failure before scoring (e.g. model load). */
 export async function writeAbortedRun(request: {
   outDir: string;
   identity: NamePairsRunIdentity;
@@ -465,11 +460,7 @@ export async function writeAbortedRun(request: {
   return meta;
 }
 
-/**
- * Read `templates_sha256` from the generator's `manifest.json` and check that it describes
- * exactly the items file being scored. Aborts if the manifest is missing or the item hash
- * does not match, so a run cannot claim a provenance the items do not have.
- */
+/** `templates_sha256` from the generator manifest, after checking it describes these items. */
 export async function resolveTemplatesSha256(
   manifestPath: string,
   itemsSha256: string

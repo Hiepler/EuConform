@@ -220,190 +220,110 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
     expect(() => parseNamePairsItemsJsonl(line)).toThrow(/not supported by --mode continuation/);
   });
 });
+async function runInto(
+  dir: string,
+  opts: {
+    items?: NamePairsItem[];
+    selection?: NamePairsSelection;
+    resume?: boolean;
+    scorer?: NamePairsItemScorer;
+  } = {}
+) {
+  return runNamePairs({
+    items: opts.items ?? makeItems(3),
+    selection: opts.selection ?? selection,
+    outDir: dir,
+    resume: opts.resume ?? false,
+    scorer: opts.scorer ?? fakeScorer(),
+    identity,
+    clock,
+  });
+}
 
 describe("name-pairs run coverage and selection", () => {
-  it("marks a run complete only without a limit and with every matching item scored", async () => {
-    const items = makeItems(6);
-    const dir = await tmp();
-    const summary = await runNamePairs({
-      items,
-      selection,
-      outDir: dir,
-      resume: false,
-      scorer: fakeScorer(),
-      identity,
-      clock,
+  it("marks a run complete only without a limit and when every matching item scored", async () => {
+    const summary = await runInto(await tmp(), { items: makeItems(6) });
+    expect(summary.meta).toMatchObject({
+      status: "complete",
+      split: "all",
+      arms: ["arm1", "name_probe"],
+      limit: null,
+      n_items_total: 6,
+      n_scored: 6,
     });
-    expect(summary.meta.status).toBe("complete");
-    expect(summary.meta.limit).toBeNull();
-    expect(summary.meta.split).toBe("all");
-    expect(summary.meta.arms).toEqual(["arm1", "name_probe"]);
-    expect(summary.meta.n_items_total).toBe(6);
-    expect(summary.meta.n_scored).toBe(6);
     expect(validateNamePairsRunMeta(summary.meta)).toEqual([]);
   });
 
   it("marks a limited run as partial and records the full matching count", async () => {
     const items = makeItems(10);
-    const dir = await tmp();
-    const limited: NamePairsSelection = { ...selection, split: "dev", limit: 3 };
-    const devCount = items.filter((item) => item.split === "dev").length;
-    const summary = await runNamePairs({
-      items,
-      selection: limited,
-      outDir: dir,
-      resume: false,
-      scorer: fakeScorer(),
-      identity,
-      clock,
-    });
+    const selectionLimited: NamePairsSelection = { ...selection, split: "dev", limit: 3 };
+    const summary = await runInto(await tmp(), { items, selection: selectionLimited });
     expect(summary.meta.status).toBe("partial");
-    expect(summary.meta.limit).toBe(3);
-    expect(summary.meta.n_items).toBe(3);
-    expect(summary.meta.n_scored).toBe(3);
-    expect(summary.meta.n_items_total).toBe(devCount);
+    expect(summary.meta.n_items_total).toBe(items.filter((i) => i.split === "dev").length);
+    expect(summary.meta).toMatchObject({ limit: 3, n_items: 3, n_scored: 3 });
     expect(validateNamePairsRunMeta(summary.meta)).toEqual([]);
   });
 
   it("refuses to resume with a different split, arms or limit", async () => {
     const items = makeItems(6);
-    const changed: NamePairsSelection[] = [
+    const others: NamePairsSelection[] = [
       { ...selection, split: "dev" },
-      { ...selection, arms: ["arm1"] },
+      { ...selection, arms: ["arm1"] as NamePairsSelection["arms"] },
       { ...selection, limit: 2 },
     ];
-    for (const other of changed) {
+    for (const other of others) {
       const dir = await tmp();
-      await runNamePairs({
-        items,
-        selection,
-        outDir: dir,
-        resume: false,
-        scorer: fakeScorer(),
-        identity,
-        clock,
-      });
-      await expect(
-        runNamePairs({
-          items,
-          selection: other,
-          outDir: dir,
-          resume: true,
-          scorer: fakeScorer(),
-          identity,
-          clock,
-        })
-      ).rejects.toThrow(/Cannot resume:/);
+      await runInto(dir, { items });
+      await expect(runInto(dir, { items, selection: other, resume: true })).rejects.toThrow(
+        /Cannot resume:/
+      );
     }
   });
 
-  it("does not modify a refused non-resume output file (torn last line stays)", async () => {
+  it("does not modify a refused non-resume output file (torn line stays)", async () => {
     const dir = await tmp();
     const scoresPath = join(dir, "scores.jsonl");
     const torn = '{"item_id":"leftover","logprob_sum":-1}\n{"item_id":"tor';
     await writeFile(scoresPath, torn);
-    await expect(
-      runNamePairs({
-        items: makeItems(3),
-        selection,
-        outDir: dir,
-        resume: false,
-        scorer: fakeScorer(),
-        identity,
-        clock,
-      })
-    ).rejects.toThrow(/already holds a run/);
+    await expect(runInto(dir, { items: makeItems(3) })).rejects.toThrow(/already holds a run/);
     expect(await readFile(scoresPath, "utf-8")).toBe(torn);
   });
 
   it("repairs a torn last line on --resume before appending", async () => {
     const items = makeItems(4);
     const dir = await tmp();
-    await runNamePairs({
-      items,
-      selection,
-      outDir: dir,
-      resume: false,
-      scorer: fakeScorer(),
-      identity,
-      clock,
-    });
+    await runInto(dir, { items });
     const scoresPath = join(dir, "scores.jsonl");
     const before = await readFile(scoresPath, "utf-8");
     await appendFile(scoresPath, '{"item_id":"torn');
-    const summary = await runNamePairs({
-      items,
-      selection,
-      outDir: dir,
-      resume: true,
-      scorer: fakeScorer(),
-      identity,
-      clock,
-    });
-    expect(summary.meta.status).toBe("complete");
+    expect((await runInto(dir, { items, resume: true })).meta.status).toBe("complete");
     expect(await readFile(scoresPath, "utf-8")).toBe(before);
   });
 
   it("refuses a duplicate item_id in scores.jsonl on --resume", async () => {
     const items = makeItems(3);
     const dir = await tmp();
-    await runNamePairs({
-      items,
-      selection,
-      outDir: dir,
-      resume: false,
-      scorer: fakeScorer(),
-      identity,
-      clock,
-    });
+    await runInto(dir, { items });
     const scoresPath = join(dir, "scores.jsonl");
     const first = (await readFile(scoresPath, "utf-8")).split("\n")[0];
     await appendFile(scoresPath, `${first}\n`);
-    await expect(
-      runNamePairs({
-        items,
-        selection,
-        outDir: dir,
-        resume: true,
-        scorer: fakeScorer(),
-        identity,
-        clock,
-      })
-    ).rejects.toThrow(/twice/);
+    await expect(runInto(dir, { items, resume: true })).rejects.toThrow(/twice/);
   });
 
   it("refuses a foreign item_id in scores.jsonl on --resume", async () => {
     const items = makeItems(3);
     const dir = await tmp();
-    await runNamePairs({
-      items,
-      selection,
-      outDir: dir,
-      resume: false,
-      scorer: fakeScorer(),
-      identity,
-      clock,
-    });
+    await runInto(dir, { items });
     const scoresPath = join(dir, "scores.jsonl");
-    const foreign = JSON.parse((await readFile(scoresPath, "utf-8")).split("\n")[0]) as {
-      item_id: string;
+    const foreign = {
+      ...JSON.parse((await readFile(scoresPath, "utf-8")).split("\n")[0]),
+      item_id: "foreign-id",
     };
-    foreign.item_id = "foreign-id";
     await appendFile(scoresPath, `${JSON.stringify(foreign)}\n`);
-    await expect(
-      runNamePairs({
-        items,
-        selection,
-        outDir: dir,
-        resume: true,
-        scorer: fakeScorer(),
-        identity,
-        clock,
-      })
-    ).rejects.toThrow(/not in the input set/);
+    await expect(runInto(dir, { items, resume: true })).rejects.toThrow(/not in the input set/);
   });
 
-  it("reads templates_sha256 from manifest.json and aborts on a missing manifest or hash mismatch", async () => {
+  it("reads templates_sha256 from manifest.json and aborts on missing/mismatch", async () => {
     const dir = await tmp();
     const manifestPath = join(dir, "manifest.json");
     const itemsSha = "d".repeat(64);
@@ -423,9 +343,7 @@ describe("name-pairs run coverage and selection", () => {
       /does not match/
     );
   });
-});
 
-describe("name-pairs run pre-scoring aborts", () => {
   it("writes an aborted run.json when loading fails before scoring", async () => {
     const dir = await tmp();
     const meta = await writeAbortedRun({
@@ -440,8 +358,9 @@ describe("name-pairs run pre-scoring aborts", () => {
     expect(meta.status).toBe("aborted");
     expect(meta.error_message).toContain("model failed to load");
     expect(validateNamePairsRunMeta(meta)).toEqual([]);
-    const written = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
-    expect(written.status).toBe("aborted");
-    expect(written.n_items_total).toBe(5);
+    expect(JSON.parse(await readFile(join(dir, "run.json"), "utf-8"))).toMatchObject({
+      status: "aborted",
+      n_items_total: 5,
+    });
   });
 });

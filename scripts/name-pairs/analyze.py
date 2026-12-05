@@ -1442,6 +1442,9 @@ def h3_spearman(nv, arm2a_means, seed, n_boot):
     columns = ["model_id", "question_id", "group", "rho", "ci_low", "ci_high", "n_names"]
     if arm2a_means is None or arm2a_means.empty:
         return pd.DataFrame(columns=columns)
+    # The 200,000 draws are reserved for the 24 family contrasts; the descriptive
+    # Spearman interval uses a capped number of person-level draws to stay tractable.
+    n_boot = min(int(n_boot), 2000)
     rows = []
     for (model_id, question_id), right in arm2a_means.groupby(
         ["model_id", "question_id"], sort=True

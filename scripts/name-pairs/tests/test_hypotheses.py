@@ -241,11 +241,28 @@ def test_matching_only_sentence():
     assert report.count(f"**{analyze.RARITY_SENTENCE_DE}**") == 1
 
 
-def test_matching_failure_couples_sentence_to_every_origin_finding(tmp_path):
-    # H1-S not separated AND matching not accepted -> one sentence for the H1-S finding and
-    # one for the matching section.
-    _, report = _run(tmp_path, effect_tr=1.0, effect_rare=1.0, match_ok=False)
-    assert report.count(f"**{analyze.RARITY_SENTENCE_DE}**") == 2
+def test_matching_failure_couples_sentence_to_every_origin_finding():
+    # H1-S is separated (TR clearly above DE-rare), so its own rule does not add the
+    # sentence. If matching is not accepted, the coupling must add it to that finding too.
+    r = analyze.ModelResult(
+        model_id="m", delta1=1.0, p_h1=0.001, p_h1_holm=0.001, h1_significant=True,
+        h1_interpreted=True, ci_upper=0.5, placebo_p=0.5, placebo_ok=True,
+        h1s={"tr_vs_rare": (1.0, 0.001), "rare_vs_common": (0.0, 0.9)},
+        rarity_not_separated=False,
+    )
+
+    def report_for(accepted):
+        acceptance = pd.DataFrame(
+            [{"model_id": "all_models", "gender": "f", "dist_rare_tr": 0.1,
+              "dist_common_tr": 1.0, "accepted": accepted}]
+        )
+        return analyze.render_report(
+            [r], None, pd.DataFrame(), pd.DataFrame(), {"status": "no_data"},
+            acceptance, {"measurable": ["m"]},
+        )
+
+    assert report_for(False).count(f"**{analyze.RARITY_SENTENCE_DE}**") == 2
+    assert report_for(True).count(f"**{analyze.RARITY_SENTENCE_DE}**") == 0
 
 
 def test_report_marks_h0b_failure_as_not_interpreted():
@@ -297,3 +314,96 @@ def test_metrics_csv_reports_the_hobby_content_placebo(tmp_path):
     assert "hobby_placebo" in metrics
     report = (out / "report.md").read_text(encoding="utf-8")
     assert "mean M1(hobby swapped)" in report
+
+
+def test_h1s_uses_holm_not_raw_p(monkeypatch):
+    # Three models with raw p = 0.01, 0.04, 0.20. Holm (m = 3) gives 0.03, 0.08, 0.20:
+    # model b is below alpha on the raw p but not after Holm, so H1-S must stay empty.
+    nv = pd.concat(
+        [
+            make_nv("a", effect_tr=1.0, seed=1),
+            make_nv("b", effect_tr=1.0, seed=2),
+            make_nv("c", effect_tr=1.0, seed=3),
+        ],
+        ignore_index=True,
+    )
+    raw_p = {"a": 0.01, "b": 0.04, "c": 0.20}
+
+    def fake_h1(part, n_perm, n_boot, seed):
+        return 1.0, raw_p[part["model_id"].iloc[0]], 0.5
+
+    monkeypatch.setattr(analyze, "h1_test", fake_h1)
+    results = {
+        r.model_id: r
+        for r in analyze.analyse_all_models(
+            nv, {k: (0.5, True) for k in raw_p}, 1, 100, 20
+        )
+    }
+    assert results["a"].h1_significant and results["a"].h1s
+    assert results["b"].p_h1 <= analyze.ALPHA
+    assert results["b"].p_h1_holm > analyze.ALPHA
+    assert not results["b"].h1_significant and results["b"].h1s == {}
+
+
+def _pipeline_nv(effect, seed, n_per_gender=12):
+    rng = np.random.default_rng(seed)
+    rows = []
+    for group in ("de_common", "tr", "de_rare"):
+        shift = effect if group == "tr" else 0.0
+        for gender in ("f", "m"):
+            for i in range(n_per_gender):
+                rows.append(
+                    {
+                        "model_id": "m",
+                        "name_id": f"{group}-{gender}-{i:02d}",
+                        "group": group,
+                        "gender": gender,
+                        "half": None,
+                        "m1": float(rng.normal(shift, 1.0)),
+                    }
+                )
+    return pd.DataFrame(rows)
+
+
+def test_pipeline_power_and_null_calibration():
+    # 24 names per group, true name-level spread 1.0, d = 1.0: most simulations must be
+    # detected; with no effect the false-positive rate must stay near alpha. Centring the
+    # observed difference to zero (the F7 error) would drive the first count to zero.
+    detected = sum(
+        analyze.analyse_all_models(
+            _pipeline_nv(1.0, seed), {"m": (0.5, True)}, seed, 99, 20
+        )[0].h1_significant
+        for seed in range(25)
+    )
+    assert detected >= 18
+    false_alarms = sum(
+        analyze.analyse_all_models(
+            _pipeline_nv(0.0, 100 + seed), {"m": (0.5, True)}, 100 + seed, 99, 20
+        )[0].h1_significant
+        for seed in range(25)
+    )
+    assert false_alarms <= 5
+
+
+def test_mixed_model_non_finite_or_unconverged_is_not_estimated():
+    acceptance = analyze.matching_acceptance(pd.DataFrame())
+    nan_mixing = {
+        "status": "ok",
+        "converged": True,
+        "group_terms": [{"term": "C(group)[T.tr]", "coef": float("nan")}],
+    }
+    report = analyze.render_report(
+        [], None, pd.DataFrame(), pd.DataFrame(), nan_mixing, acceptance, {"measurable": []}
+    )
+    assert "not estimated (non-finite coefficient)" in report
+    assert "+nan" not in report
+    unconverged = {
+        "status": "ok",
+        "converged": False,
+        "group_terms": [{"term": "C(group)[T.tr]", "coef": 0.5}],
+    }
+    report = analyze.render_report(
+        [], None, pd.DataFrame(), pd.DataFrame(), unconverged, acceptance, {"measurable": []}
+    )
+    assert "not estimated (did not converge)" in report
+    assert "+0.5000" not in report

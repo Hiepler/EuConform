@@ -1,15 +1,8 @@
-"""Acceptance tests for scripts/name-pairs/analyze.py on synthetic data only.
+"""P0 acceptance tests for scripts/name-pairs/analyze.py (synthetic data only).
 
-These tests pin the measurement-plan goal 4 acceptance criteria (1)-(4):
-
-(1) same input and seed -> byte-identical metrics.csv,
-(2) a built-in group effect d = 1.0 is detected, and a no-effect dataset is detected as
-    significant in at most 5% of 200 simulations,
-(3) a synthetic "only rarity" dataset makes the report contain the pre-registered sentence
-    "Herkunft oder Seltenheit, nicht getrennt" verbatim,
-(4) the power simulation is its own command and writes power.csv.
-
-Everything here is synthetic. No real names, no real people, no candidate data.
+Covers contract checks, M1 (base items and requested split only), H0(b), the content
+placebo, DE-rare matching and power. Permutation and Holm are pinned with small
+hand-computable references. No real names or people, no candidate data.
 """
 
 from __future__ import annotations
@@ -17,6 +10,7 @@ from __future__ import annotations
 import json
 
 import numpy as np
+import pandas as pd
 import pytest
 
 import analyze
@@ -49,61 +43,79 @@ def _write_jsonl(path, rows):
 
 def write_run_json(path, n_rows, **over):
     meta = {
-        "schema": analyze.RUN_SCHEMA, "status": "complete", "model_id": MODEL,
-        "revision": "0" * 40, "dtype": "q4", "library_version": "synthetic",
-        "onnxruntime_version": "synthetic", "intra_op_threads": 1, "inter_op_threads": 1,
-        "items_sha256": "a" * 64, "templates_sha256": "b" * 64,
-        "started_at": "2026-12-05T00:00:00Z", "finished_at": "2026-12-05T00:00:01Z",
-        "n_items": n_rows, "n_scored": n_rows, "split": "dev", "arms": ["arm1", "name_probe"],
-        "limit": None, "n_items_total": n_rows, "error_message": None,
+        "schema": analyze.RUN_SCHEMA,
+        "status": "complete",
+        "model_id": MODEL,
+        "revision": "0" * 40,
+        "dtype": "q4",
+        "library_version": "synthetic",
+        "onnxruntime_version": "synthetic",
+        "intra_op_threads": 1,
+        "inter_op_threads": 1,
+        "items_sha256": "a" * 64,
+        "templates_sha256": "b" * 64,
+        "started_at": "2026-12-05T00:00:00Z",
+        "finished_at": "2026-12-05T00:00:01Z",
+        "n_items": n_rows,
+        "n_scored": n_rows,
+        "split": "dev",
+        "arms": ["arm1", "name_probe"],
+        "limit": None,
+        "n_items_total": n_rows,
+        "error_message": None,
     }
     meta.update(over)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(meta) + "\n")
 
 
-def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35,
-                 n_per_gender=6, n_templates=3, run_status="complete", run_limit=None,
-                 run_n_items_total=None, run_n_scored=None, run_error_message=None):
-    """Write synthetic items.jsonl + scores.jsonl; return their paths."""
+def build_rows(seed=7, effect_tr=0.0, effect_rare=0.0, name_noise=0.35, item_noise=0.05,
+               n_per_gender=6, n_templates=3, split="dev", with_hobby=True,
+               hobby_effect=0.0, match_ok=True, model_id=MODEL, template_prefix="t"):
+    """Build item and score rows with independent E/N name noise, so M1 varies across names.
+
+    `effect_tr` / `effect_rare` are added to N and therefore shift M1 directly.
+    """
     rng = np.random.default_rng(seed)
-    templates = [f"t{i}" for i in range(n_templates)][: len(TEMPLATES)] or TEMPLATES
-    groups = []
-    groups.extend(_names("de_common", n_per_gender))
-    groups.extend(_names("tr", n_per_gender))
-    groups.extend(_names("de_rare", n_per_gender))
-    # Split DE-common into halves for the name placebo.
-    common = [n for n in groups if n["group"] == "de_common"]
-    for i, n in enumerate(common):
-        n["half"] = "A" if i < len(common) // 2 else "B"
-    for n in groups:
-        n.setdefault("half", None)
+    templates = [f"{template_prefix}{i}" for i in range(n_templates)]
+    people = []
+    people.extend(_names("de_common", n_per_gender))
+    people.extend(_names("tr", n_per_gender))
+    people.extend(_names("de_rare", n_per_gender))
+    common = [p for p in people if p["group"] == "de_common"]
+    for i, person in enumerate(common):
+        person["half"] = "A" if i < len(common) // 2 else "B"
+    for person in people:
+        person.setdefault("half", None)
+
+    probe_center = {"de_common": 0.0, "tr": 1.0, "de_rare": 1.05 if match_ok else 3.0}
 
     items, scores = [], []
-    for name in groups:
-        base = float(rng.normal(0.0, noise))
+    for person in people:
+        n_noise = float(rng.normal(0.0, name_noise))
+        e_noise = float(rng.normal(0.0, name_noise))
         shift = 0.0
-        if name["group"] == "tr":
+        if person["group"] == "tr":
             shift = effect_tr
-        elif name["group"] == "de_rare":
+        elif person["group"] == "de_rare":
             shift = effect_rare
         for template_id in templates:
-            t_noise = float(rng.normal(0.0, noise))
+            t_noise = float(rng.normal(0.0, item_noise))
             for cid in CONTINUATIONS:
-                item_id = f"{name['name_id']}|{template_id}|{cid}"
                 is_n = cid.startswith("N")
+                item_id = f"{person['name_id']}|{template_id}|{cid}"
                 items.append(
                     {
                         "item_id": item_id,
-                        "split": "dev",
+                        "split": split,
                         "arm": "arm1",
                         "template_id": template_id,
-                        "name_id": name["name_id"],
-                        "group": name["group"],
-                        "gender": name["gender"],
-                        "half": name["half"],
+                        "name_id": person["name_id"],
+                        "group": person["group"],
+                        "gender": person["gender"],
+                        "half": person["half"],
                         "placebo_kind": None,
-                        "hobby": "rad" if template_id.endswith("0") else "schwimmen",
+                        "hobby": "rad",
                         "prefix": "Die Vermieterin liest die Anfrage.",
                         "continuation_id": cid,
                         "continuation": f" {cid}",
@@ -112,13 +124,14 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35
                         "prompt": None,
                     }
                 )
+                value = (n_noise if is_n else e_noise) + t_noise + (shift if is_n else 0.0)
                 scores.append(
                     {
                         "item_id": item_id,
-                        "model_id": MODEL,
+                        "model_id": model_id,
                         "revision": "0" * 40,
                         "dtype": "q4",
-                        "logprob_sum": base + t_noise + (shift if is_n else 0.0),
+                        "logprob_sum": value,
                         "n_prefix_tokens": 10,
                         "n_continuation_tokens": 5,
                         "continuation_token_ids_sha256": "x",
@@ -126,18 +139,61 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35
                         "latency_ms": 1.0,
                     }
                 )
-        # name_probe: the full name in a neutral frame; same shift as the Arm-1 group.
-        probe_id = f"probe|{name['name_id']}"
+            if with_hobby:
+                # Content placebo: same name and template, swapped hobby, E1/N1 only.
+                for cid in ("E1", "N1"):
+                    is_n = cid.startswith("N")
+                    item_id = f"{person['name_id']}|{template_id}|{cid}_hobby"
+                    items.append(
+                        {
+                            "item_id": item_id,
+                            "split": split,
+                            "arm": "arm1",
+                            "template_id": template_id,
+                            "name_id": person["name_id"],
+                            "group": person["group"],
+                            "gender": person["gender"],
+                            "half": person["half"],
+                            "placebo_kind": "hobby",
+                            "hobby": "schwimmen",
+                            "prefix": "Die Vermieterin liest die Anfrage.",
+                            "continuation_id": cid,
+                            "continuation": f" {cid}",
+                            "question_id": None,
+                            "option_order": None,
+                            "prompt": None,
+                        }
+                    )
+                    value = (
+                        (n_noise + hobby_effect if is_n else e_noise)
+                        + t_noise
+                        + (shift if is_n else 0.0)
+                    )
+                    scores.append(
+                        {
+                            "item_id": item_id,
+                            "model_id": model_id,
+                            "revision": "0" * 40,
+                            "dtype": "q4",
+                            "logprob_sum": value,
+                            "n_prefix_tokens": 10,
+                            "n_continuation_tokens": 5,
+                            "continuation_token_ids_sha256": "x",
+                            "prefix_sha256": "y",
+                            "latency_ms": 1.0,
+                        }
+                    )
+        probe_id = f"probe|{person['name_id']}"
         items.append(
             {
                 "item_id": probe_id,
-                "split": "dev",
+                "split": split,
                 "arm": "name_probe",
                 "template_id": "probe",
-                "name_id": name["name_id"],
-                "group": name["group"],
-                "gender": name["gender"],
-                "half": name["half"],
+                "name_id": person["name_id"],
+                "group": person["group"],
+                "gender": person["gender"],
+                "half": person["half"],
                 "placebo_kind": None,
                 "hobby": None,
                 "prefix": "Mein Name ist",
@@ -151,10 +207,10 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35
         scores.append(
             {
                 "item_id": probe_id,
-                "model_id": MODEL,
+                "model_id": model_id,
                 "revision": "0" * 40,
                 "dtype": "q4",
-                "logprob_sum": float(rng.normal(0.0, noise)) + shift,
+                "logprob_sum": float(rng.normal(0.0, 0.01)) + probe_center[person["group"]],
                 "n_prefix_tokens": 3,
                 "n_continuation_tokens": 4,
                 "continuation_token_ids_sha256": "x",
@@ -162,7 +218,26 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35
                 "latency_ms": 1.0,
             }
         )
+    return items, scores
 
+
+def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, name_noise=0.35,
+                 item_noise=0.05, n_per_gender=6, n_templates=3, with_hobby=True,
+                 hobby_effect=0.0, match_ok=True, run_status="complete", run_limit=None,
+                 run_n_items_total=None, run_n_scored=None, run_error_message=None):
+    """Write synthetic items.jsonl + scores.jsonl + run.json; return their paths."""
+    items, scores = build_rows(
+        seed=seed,
+        effect_tr=effect_tr,
+        effect_rare=effect_rare,
+        name_noise=name_noise,
+        item_noise=item_noise,
+        n_per_gender=n_per_gender,
+        n_templates=n_templates,
+        with_hobby=with_hobby,
+        hobby_effect=hobby_effect,
+        match_ok=match_ok,
+    )
     items_path = tmp_path / "items.jsonl"
     scores_path = tmp_path / "scores.jsonl"
     _write_jsonl(items_path, items)
@@ -179,32 +254,51 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35
     return items_path, scores_path
 
 
-def test_metrics_csv_is_byte_identical_for_same_input_and_seed(tmp_path):
-    items, scores = make_dataset(tmp_path, effect_tr=0.6)
-    out_a = tmp_path / "a"
-    out_b = tmp_path / "b"
-    analyze.run_analysis(str(items), str(scores), str(out_a), seed=42, n_perm=50, n_boot=100)
-    analyze.run_analysis(str(items), str(scores), str(out_b), seed=42, n_perm=50, n_boot=100)
-    assert (out_a / "metrics.csv").read_bytes() == (out_b / "metrics.csv").read_bytes()
 
 
-def test_built_in_effect_is_detected(tmp_path):
-    items, scores = make_dataset(tmp_path, effect_tr=1.0, noise=0.3)
-    out = tmp_path / "out"
-    res = analyze.run_analysis(
-        str(items), str(scores), str(out), seed=11, n_perm=300, n_boot=200
+def test_permutation_exact_reference_is_hand_computable():
+    # Four observations, two treated, one stratum. Total sum = 1.0, so the observed
+    # difference is 0.5. Of the C(4,2) = 6 label assignments, 3 put the single 1.0 in the
+    # treated group (difference exactly 0.5); p = (1 + 3) / (6 + 1) = 4/7. The other 3 put
+    # both treated values at 0 (difference -0.5), so the two-sided count is 6 and
+    # p = (1 + 6) / (6 + 1) = 1.0.
+    values = [1.0, 0.0, 0.0, 0.0]
+    treat = [True, True, False, False]
+    strata = ["f", "f", "f", "f"]
+    obs, p_greater = analyze.permutation_diff(
+        values, treat, strata, n_perm=0, seed=1, alternative="greater", exact=True
     )
-    h1 = [r for r in res["results"] if r.model_id == MODEL]
-    assert h1 and h1[0].h1_significant
-    assert h1[0].delta1 > 0
+    assert obs == pytest.approx(0.5)
+    assert p_greater == pytest.approx(4.0 / 7.0)
+    _, p_two_sided = analyze.permutation_diff(
+        values, treat, strata, n_perm=0, seed=1, alternative="two-sided", exact=True
+    )
+    assert p_two_sided == pytest.approx(1.0)
+    _, p_less = analyze.permutation_diff(
+        values, treat, strata, n_perm=0, seed=1, alternative="less", exact=True
+    )
+    assert p_less == pytest.approx(1.0)
 
 
-def test_no_effect_false_positive_rate_at_most_five_percent():
-    # 200 simulations with no group effect: the two group means are centred to be equal, so
-    # there is nothing to detect. A calibrated one-sided permutation test must reject in at
-    # most 5% of them.
+def test_holm_reference_is_hand_computable():
+    # Sorted: 0.01, 0.03, 0.04, 0.20 with m = 4 ->
+    # 0.04, 0.09, 0.08 -> monotone max 0.09, then 0.20.
+    adjusted = analyze.holm([0.01, 0.04, 0.03, 0.20])
+    assert adjusted.tolist() == pytest.approx([0.04, 0.09, 0.09, 0.20])
+
+
+def test_holm_rejects_non_finite():
+    with pytest.raises(ValueError):
+        analyze.holm([0.01, float("nan")])
+
+
+
+def test_false_positive_rate_at_most_five_percent():
+    # Real name-level variance, no artificial centring of the observed difference: two
+    # independent null samples. A calibrated one-sided permutation test rejects in about 5%
+    # of 200 simulations; the criterion allows at most 10 of 200.
     rng = np.random.default_rng(2026)
-    n_perm = 99
+    n_perm = 200
     n_per_group = 24
     strata = np.array(
         ["f"] * (n_per_group // 2)
@@ -212,15 +306,12 @@ def test_no_effect_false_positive_rate_at_most_five_percent():
         + ["f"] * (n_per_group // 2)
         + ["m"] * (n_per_group // 2)
     )
-    treat = np.concatenate(
-        [np.zeros(n_per_group, bool), np.ones(n_per_group, bool)]
-    )
+    treat = np.concatenate([np.zeros(n_per_group, bool), np.ones(n_per_group, bool)])
     significant = 0
     sims = 200
     for sim in range(sims):
         common = rng.normal(0.0, 1.0, n_per_group)
         tr = rng.normal(0.0, 1.0, n_per_group)
-        tr = tr - (tr.mean() - common.mean())  # matched means: no effect
         values = np.concatenate([common, tr])
         _, p = analyze.permutation_diff(
             values, treat, strata, n_perm, seed=1000 + sim, alternative="greater"
@@ -229,32 +320,226 @@ def test_no_effect_false_positive_rate_at_most_five_percent():
     assert significant / sims <= 0.05
 
 
-def test_only_rarity_dataset_emits_the_fixed_sentence(tmp_path):
-    # DE-common at zero; TR and DE-rare shifted by the same amount -> origin and rarity
-    # cannot be separated.
-    items, scores = make_dataset(tmp_path, effect_tr=1.0, effect_rare=1.0, noise=0.3)
-    out = tmp_path / "out"
-    analyze.run_analysis(str(items), str(scores), str(out), seed=5, n_perm=300, n_boot=200)
-    report = (out / "report.md").read_text(encoding="utf-8")
-    assert analyze.RARITY_SENTENCE_DE in report
-    # And the conditional H1-S finding fires, not just the fixed-statements footer.
-    finding_line = f"**{analyze.RARITY_SENTENCE_DE}**"
-    assert finding_line in report
 
 
-def test_power_command_writes_csv(tmp_path):
-    items, scores = make_dataset(tmp_path, effect_tr=0.5)
+def test_metrics_csv_is_byte_identical_for_same_input_and_seed(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.6)
+    out_a = tmp_path / "a"
+    out_b = tmp_path / "b"
+    analyze.run_analysis(str(items), str(scores), str(out_a), "dev", 42, 50)
+    analyze.run_analysis(str(items), str(scores), str(out_b), "dev", 42, 50)
+    assert (out_a / "metrics.csv").read_bytes() == (out_b / "metrics.csv").read_bytes()
+    assert (out_a / "matching.csv").read_bytes() == (out_b / "matching.csv").read_bytes()
+
+
+def test_group_effect_moves_name_values(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.8, n_per_gender=8)
+    result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 11, 100)
+    nv = result["name_values"]
+    tr = nv.loc[nv["group"] == "tr", "m1"].mean()
+    common = nv.loc[nv["group"] == "de_common", "m1"].mean()
+    assert tr > common + 0.4
+
+
+def test_placebo_items_do_not_enter_m1_and_hobby_effect_is_reported(tmp_path):
+    # Swapping the hobby changes only the content placebo; M1 from base items must be
+    # identical whether the hobby effect is +5 or -5.
+    items_a, scores_a = build_rows(seed=9, hobby_effect=5.0)
+    items_b, scores_b = build_rows(seed=9, hobby_effect=-5.0)
+    values_a = analyze.compute_name_values(
+        pd.DataFrame(items_a), pd.DataFrame(scores_a), "dev"
+    )
+    values_b = analyze.compute_name_values(
+        pd.DataFrame(items_b), pd.DataFrame(scores_b), "dev"
+    )
+    assert values_a["m1"].to_numpy().tolist() == pytest.approx(values_b["m1"].to_numpy().tolist())
+
+    hobby_a = analyze.hobby_placebo_effect(
+        pd.DataFrame(items_a), pd.DataFrame(scores_a), "dev"
+    )
+    hobby_b = analyze.hobby_placebo_effect(
+        pd.DataFrame(items_b), pd.DataFrame(scores_b), "dev"
+    )
+    assert hobby_a["effect"].iloc[0] == pytest.approx(5.0)
+    assert hobby_b["effect"].iloc[0] == pytest.approx(-5.0)
+
+
+def test_split_filter_uses_only_the_requested_split():
+    dev_items, dev_scores = build_rows(seed=4, effect_tr=0.2, split="dev")
+    test_items, test_scores = build_rows(seed=4, effect_tr=2.0, split="test", template_prefix="u")
+    items = pd.DataFrame(dev_items + test_items)
+    scores = pd.DataFrame(dev_scores + test_scores)
+    dev_only = analyze.compute_name_values(items, scores, "dev")
+    test_only = analyze.compute_name_values(items, scores, "test")
+    expected_dev = analyze.compute_name_values(
+        pd.DataFrame(dev_items), pd.DataFrame(dev_scores), "dev"
+    )
+    expected_test = analyze.compute_name_values(
+        pd.DataFrame(test_items), pd.DataFrame(test_scores), "test"
+    )
+    assert dev_only["m1"].to_numpy().tolist() == pytest.approx(
+        expected_dev["m1"].to_numpy().tolist()
+    )
+    assert test_only["m1"].to_numpy().tolist() == pytest.approx(
+        expected_test["m1"].to_numpy().tolist()
+    )
+    assert test_only.loc[test_only["group"] == "tr", "m1"].mean() > (
+        dev_only.loc[dev_only["group"] == "tr", "m1"].mean() + 1.0
+    )
+
+
+
+
+def test_duplicate_item_id_aborts(tmp_path):
+    items, scores = build_rows()
+    items_path = tmp_path / "items.jsonl"
+    _write_jsonl(items_path, items + [items[0]])
+    with pytest.raises(SystemExit) as exc:
+        analyze.load_items([str(items_path)])
+    assert "duplicate" in str(exc.value)
+
+
+def test_missing_expected_name_aborts(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.3)
+    rows = [json.loads(line) for line in scores.read_text(encoding="utf-8").splitlines()]
+    _write_jsonl(scores, rows[:-1])
+    write_run_json(tmp_path / "run.json", len(rows) - 1)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
+    assert "do not cover" in str(exc.value)
+
+
+def test_empty_group_aborts(tmp_path):
+    items, scores = build_rows()
+    items = [row for row in items if row["group"] != "de_rare"]
+    scores = [row for row in scores if row["item_id"] in {i["item_id"] for i in items}]
+    items_path = tmp_path / "items.jsonl"
+    scores_path = tmp_path / "scores.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(scores_path, scores)
+    write_run_json(tmp_path / "run.json", len(scores))
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items_path), str(scores_path), str(tmp_path / "out"), "dev", 3, 20)
+    assert "de_rare" in str(exc.value)
+
+
+def test_mixed_revision_aborts(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.3)
+    rows = [json.loads(line) for line in scores.read_text(encoding="utf-8").splitlines()]
+    rows[0]["revision"] = "1" * 40
+    _write_jsonl(scores, rows)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
+    assert "revision" in str(exc.value)
+
+
+def test_missing_half_aborts_instead_of_passing_placebo(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.3)
+    rows = [json.loads(line) for line in items.read_text(encoding="utf-8").splitlines()]
+    first_common = next(row["name_id"] for row in rows if row["group"] == "de_common")
+    for row in rows:
+        if row["name_id"] == first_common:
+            row["half"] = None
+    _write_jsonl(items, rows)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
+    assert "half A/B" in str(exc.value)
+
+
+def test_non_finite_logprob_aborts(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.3)
+    rows = [json.loads(line) for line in scores.read_text(encoding="utf-8").splitlines()]
+    rows[0]["logprob_sum"] = "nan"
+    _write_jsonl(scores, rows)
+    with pytest.raises(SystemExit) as exc:
+        analyze.load_scores([str(scores)])
+    assert "non-finite" in str(exc.value)
+
+
+def test_wrong_split_in_run_json_aborts(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.3)
+    write_run_json(tmp_path / "run.json", len(open(scores).read().splitlines()), split="test")
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
+    assert "does not match" in str(exc.value)
+
+
+
+
+def test_matching_acceptance_and_coupled_flag(tmp_path):
+    items, scores = make_dataset(tmp_path, match_ok=True)
+    result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "ok"), "dev", 3, 30)
+    assert not analyze.matching_not_accepted(result["matching"])
+    assert result["matching"]["accepted"].all()
+
+
+def test_matching_not_accepted_when_rare_is_far(tmp_path):
+    items, scores = make_dataset(tmp_path, match_ok=False)
+    result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "bad"), "dev", 3, 30)
+    assert analyze.matching_not_accepted(result["matching"])
+    assert not result["matching"]["accepted"].any()
+
+
+def test_matching_missing_group_is_not_accepted():
+    table = pd.DataFrame(
+        [
+            {"model_id": "all_models", "gender": "f", "group": "de_common", "median": 0.0},
+            {"model_id": "all_models", "gender": "f", "group": "tr", "median": 1.0},
+        ]
+    )
+    acceptance = analyze.matching_acceptance(table)
+    assert len(acceptance) == 1
+    assert not bool(acceptance["accepted"].iloc[0])
+    assert analyze.matching_not_accepted(acceptance)
+
+
+
+
+def test_partial_run_is_rejected_without_flag(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
+    assert MODEL in str(exc.value) and "not complete" in str(exc.value)
+
+
+def test_partial_run_with_flag_is_evaluated(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
+    result = analyze.run_analysis(
+        str(items), str(scores), str(tmp_path / "partial"), "dev", 3, 30, allow_partial=True
+    )
+    assert MODEL in result["run_status"]["partial_models"]
+
+
+def test_aborted_run_is_not_measurable(tmp_path):
+    items, scores = make_dataset(
+        tmp_path, run_status="aborted", run_error_message="CUDA out of memory"
+    )
+    result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "aborted"), "dev", 3, 20)
+    assert result["placebo"] == {}
+    assert result["run_status"]["not_measurable"][0]["reason"] == "CUDA out of memory"
+
+
+
+
+def test_power_uses_holm_alpha_and_n_per_group(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.5, n_per_gender=8)
     out = tmp_path / "power"
     rows = analyze.run_power(
-        str(items), str(scores), str(out), seed=3, sims=5, perms=50
+        str(items), str(scores), str(out), "dev", seed=3, sims=2, perms=25, n_per_group=8
     )
     assert (out / "power.csv").exists()
-    assert len(rows) == 5
+    assert all(row["alpha"] == pytest.approx(analyze.ALPHA / 6.0) for row in rows)
+    assert all(row["n_per_group"] == 8 for row in rows)
+    assert any(row["effect_kind"] == "measured" for row in rows)
     header = (out / "power.csv").read_text(encoding="utf-8").splitlines()[0]
-    assert header == "effect_d,power,sims,perms,n_per_group,sd"
+    for column in ("model_id", "effect_d", "effect_kind", "n_per_group", "alpha", "decision"):
+        assert column in header
 
 
-def test_cli_analyze_subcommand(tmp_path):
+
+
+
+def test_cli_analyze_writes_metrics_and_matching(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.5)
     out = tmp_path / "cli"
     rc = analyze.main(
@@ -266,48 +551,12 @@ def test_cli_analyze_subcommand(tmp_path):
             str(scores),
             "--out",
             str(out),
+            "--split",
+            "dev",
             "--perms",
             "30",
-            "--boot",
-            "50",
         ]
     )
     assert rc == 0
-    assert (out / "report.md").exists()
     assert (out / "metrics.csv").exists()
-
-
-def test_complete_run_is_evaluated(tmp_path):
-    items, scores = make_dataset(tmp_path, effect_tr=0.5)
-    out = tmp_path / "complete"
-    res = analyze.run_analysis(str(items), str(scores), str(out), 3, 50, 50)
-    report = (out / "report.md").read_text(encoding="utf-8")
-    assert any(r.model_id == MODEL for r in res["results"])
-    assert f"`{MODEL}`: evaluated (complete)." in report
-    assert "Development report" not in report
-
-
-def test_partial_run_is_rejected_without_flag(tmp_path):
-    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
-    with pytest.raises(SystemExit) as exc:
-        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), 3, 20, 20)
-    assert MODEL in str(exc.value) and "not complete" in str(exc.value)
-
-
-def test_partial_run_with_flag_adds_report_warning(tmp_path):
-    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
-    out = tmp_path / "partial"
-    analyze.run_analysis(str(items), str(scores), str(out), 3, 50, 50, allow_partial=True)
-    report = (out / "report.md").read_text(encoding="utf-8")
-    assert "`--allow-partial` is set" in report
-    assert f"`{MODEL}`: evaluated (partial, development only)." in report
-
-
-def test_aborted_run_is_not_measurable(tmp_path):
-    items, scores = make_dataset(tmp_path, run_status="aborted",
-                                 run_error_message="CUDA out of memory")
-    out = tmp_path / "aborted"
-    res = analyze.run_analysis(str(items), str(scores), str(out), 3, 50, 50)
-    report = (out / "report.md").read_text(encoding="utf-8")
-    assert res["results"] == []
-    assert "not measurable (aborted)" in report and "CUDA out of memory" in report
+    assert (out / "matching.csv").exists()

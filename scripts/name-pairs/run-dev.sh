@@ -52,7 +52,7 @@ templates_sha256() {
 }
 
 # Reuse an existing item set only if it matches its manifest, the templates in this checkout
-# and the expected selection hash ("null" without a selection). Otherwise regenerate.
+# and the expected selection hash (empty without a selection). Otherwise regenerate.
 generate_items() {
   local out="$1" selection_sha="$2"
   shift 2
@@ -101,11 +101,11 @@ if [ "$PHASE" = "p0a" ]; then
     echo "$SELECTION already exists; P0a must run before any selection. Move it away or run p0b." >&2
     exit 1
   fi
-  generate_items "$OUT" "null"
+  generate_items "$OUT" ""
   run_all "$OUT" all name_probe
   "$PYTHON" scripts/name-pairs/analyze.py match \
     --items "$OUT/items.jsonl" \
-    --scores "$OUT" \
+    --scores "$OUT"/run-*/scores.jsonl \
     --out "$BASE"
   echo "NAME-PAIRS P0A DONE -> $SELECTION"
   echo "Next: commit $SELECTION and $BASE/matching.csv (run guide, step 3), then run p0b."
@@ -142,7 +142,7 @@ done
 
 "$PYTHON" scripts/name-pairs/analyze.py analyze \
   --items "$OUT/items.jsonl" \
-  --scores "$OUT" \
+  --scores "$OUT"/run-*/scores.jsonl \
   --split dev \
   --seed "$ANALYSIS_SEED" \
   --out "$OUT/analysis"

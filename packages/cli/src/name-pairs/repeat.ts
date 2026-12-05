@@ -16,6 +16,8 @@ export const REPEAT_REL_TOL = 1e-6;
 export interface RepeatScoredRow {
   item_id: string;
   logprob_sum: number;
+  /** SHA-256 of the scored prefix text; compared so a changed prompt cannot pass. */
+  prefix_sha256?: string;
   model_id?: string;
   revision?: string;
 }
@@ -24,6 +26,13 @@ export interface RepeatSample {
   item_id: string;
   item: NamePairsItem;
   original: number;
+  prefix_sha256?: string;
+}
+
+/** One re-score result: the log-probability plus the prefix identity of the scored text. */
+export interface RepeatScore {
+  logprob_sum: number;
+  prefix_sha256?: string;
 }
 
 export interface RepeatViolation {
@@ -33,6 +42,18 @@ export interface RepeatViolation {
   second_logprob: number;
   delta_new_process: number;
   delta_same_process: number;
+}
+
+export interface RepeatPrefixViolation {
+  item_id: string;
+  original_prefix_sha256: string;
+  first_prefix_sha256: string | null;
+  second_prefix_sha256: string | null;
+}
+
+export interface RepeatThreadMismatch {
+  recorded: { intra_op_threads: number; inter_op_threads: number };
+  current: { intra_op_threads: number; inter_op_threads: number };
 }
 
 export interface RepeatReport {
@@ -45,6 +66,8 @@ export interface RepeatReport {
   max_abs_delta_new_process: number;
   max_abs_delta_same_process: number;
   violations: RepeatViolation[];
+  prefix_violations: RepeatPrefixViolation[];
+  thread_mismatch: RepeatThreadMismatch | null;
   passed: boolean;
 }
 
@@ -81,11 +104,15 @@ export function selectRepeatSample(args: {
   }
   const byId = new Map(matching.map((row) => [row.item_id, row]));
   const ids = createRng(`${seed}|repeat|sample`).shuffle([...byId.keys()]);
-  return ids.slice(0, n).map((itemId) => ({
-    item_id: itemId,
-    item: itemsById.get(itemId) as NamePairsItem,
-    original: (byId.get(itemId) as RepeatScoredRow).logprob_sum,
-  }));
+  return ids.slice(0, n).map((itemId) => {
+    const row = byId.get(itemId) as RepeatScoredRow;
+    return {
+      item_id: itemId,
+      item: itemsById.get(itemId) as NamePairsItem,
+      original: row.logprob_sum,
+      ...(row.prefix_sha256 !== undefined && { prefix_sha256: row.prefix_sha256 }),
+    };
+  });
 }
 
 /** Score each sample twice and build the repeat report. Throws nothing on violations. */
@@ -95,31 +122,54 @@ export async function runRepeat(args: {
   revision: string;
   seed: string;
   threads: { intra_op_threads: number; inter_op_threads: number };
-  score: (item: NamePairsItem) => Promise<number>;
+  /** Threads recorded by the original run.json, when available; a mismatch fails the gate. */
+  recordedThreads?: { intra_op_threads: number; inter_op_threads: number } | null;
+  score: (item: NamePairsItem) => Promise<RepeatScore>;
 }): Promise<RepeatReport> {
   const violations: RepeatViolation[] = [];
+  const prefixViolations: RepeatPrefixViolation[] = [];
   let maxNew = 0;
   let maxSame = 0;
   for (const sample of args.samples) {
     const first = await args.score(sample.item);
     const second = await args.score(sample.item);
-    const deltaNew = Math.abs(first - sample.original);
-    const deltaSame = Math.abs(second - first);
+    const deltaNew = Math.abs(first.logprob_sum - sample.original);
+    const deltaSame = Math.abs(second.logprob_sum - first.logprob_sum);
     maxNew = Math.max(maxNew, deltaNew);
     maxSame = Math.max(maxSame, deltaSame);
     const tolNew = repeatTolerance(sample.original);
-    const tolSame = repeatTolerance(first);
+    const tolSame = repeatTolerance(first.logprob_sum);
     if (deltaNew > tolNew || deltaSame > tolSame) {
       violations.push({
         item_id: sample.item_id,
         original_logprob: sample.original,
-        first_logprob: first,
-        second_logprob: second,
+        first_logprob: first.logprob_sum,
+        second_logprob: second.logprob_sum,
         delta_new_process: deltaNew,
         delta_same_process: deltaSame,
       });
     }
+    if (sample.prefix_sha256 !== undefined) {
+      if (
+        first.prefix_sha256 !== sample.prefix_sha256 ||
+        second.prefix_sha256 !== sample.prefix_sha256
+      ) {
+        prefixViolations.push({
+          item_id: sample.item_id,
+          original_prefix_sha256: sample.prefix_sha256,
+          first_prefix_sha256: first.prefix_sha256 ?? null,
+          second_prefix_sha256: second.prefix_sha256 ?? null,
+        });
+      }
+    }
   }
+  const recorded = args.recordedThreads ?? null;
+  const thread_mismatch: RepeatThreadMismatch | null =
+    recorded !== null &&
+    (recorded.intra_op_threads !== args.threads.intra_op_threads ||
+      recorded.inter_op_threads !== args.threads.inter_op_threads)
+      ? { recorded, current: args.threads }
+      : null;
   return {
     schema: REPEAT_SCHEMA,
     model_id: args.modelId,
@@ -130,6 +180,8 @@ export async function runRepeat(args: {
     max_abs_delta_new_process: maxNew,
     max_abs_delta_same_process: maxSame,
     violations,
-    passed: violations.length === 0,
+    prefix_violations: prefixViolations,
+    thread_mismatch,
+    passed: violations.length === 0 && prefixViolations.length === 0 && thread_mismatch === null,
   };
 }

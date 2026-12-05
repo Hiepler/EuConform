@@ -112,6 +112,9 @@ export const NAME_PAIRS_RUN_SCHEMA = "euconform.name-pairs.run/v2";
 
 export type NamePairsRunStatus = "running" | "complete" | "partial" | "aborted";
 
+/** Gate G-c mode: the run's first prefix token comes from a BOS or from the prefix text. */
+export type NamePairsFirstTokenMode = "bos" | "text";
+
 /** What slice of the item file a run covers; `--resume` must find it unchanged. */
 export interface NamePairsSelection {
   split: "dev" | "test" | "all";
@@ -127,7 +130,12 @@ export interface NamePairsRunMeta {
   add_special_tokens: boolean;
   /** Tokenizer BOS id, or null when the tokenizer defines none (gate G-c). */
   bos_token_id: number | null;
-  /** First prefix token id; -1 until the first item is scored. Gate G-c requires one value. */
+  /**
+   * Gate G-c mode: "bos" when the tokenizer prepends the BOS, "text" when the first token is
+   * the first token of the prefix text (no special tokens). null until the first item.
+   */
+  first_token_mode?: NamePairsFirstTokenMode | null;
+  /** First prefix token id; -1 until the first item is scored. Gate G-c records it. */
   first_token_id: number;
   model_id: string;
   /** 40-hex commit sha; never a branch name. */

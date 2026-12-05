@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { type ContinuationScoringDeps, scoreContinuation } from "@euconform/core";
 import {
   NAME_PAIRS_RUN_SCHEMA,
+  type NamePairsFirstTokenMode,
   type NamePairsItem,
   type NamePairsManifest,
   type NamePairsRunMeta,
@@ -48,6 +49,11 @@ export interface NamePairsRunRequest {
   resume: boolean;
   scorer: NamePairsItemScorer;
   identity: NamePairsRunIdentity;
+  /**
+   * Gate G-c text mode: first token id of `text` encoded without special tokens. Required
+   * for runs whose tokenizer adds no BOS; a missing hook aborts in text mode.
+   */
+  firstTokenWithoutSpecialTokens?: (text: string) => number;
   now?: () => Date;
   clock?: () => number;
   onProgress?: (done: number, total: number) => void;
@@ -73,6 +79,47 @@ export function sha256Hex(text: string): string {
 export function resolveBosTokenId(tokenizer: unknown): number | null {
   const value = (tokenizer as { bos_token_id?: unknown } | null | undefined)?.bos_token_id;
   return typeof value === "number" ? value : null;
+}
+
+/**
+ * Gate G-c for one item. A tokenizer that prepends a BOS makes every item start with that
+ * BOS; without a BOS the first token must be the first token of the item's own prefix text
+ * encoded with `add_special_tokens: false`, so no hidden special token slips in. The mode is
+ * fixed by the first item and recorded in `run.json`.
+ */
+export function checkFirstTokenGate(args: {
+  meta: NamePairsRunMeta;
+  bosTokenId: number | null;
+  item: NamePairsItem;
+  firstTokenId: number;
+  firstTokenWithoutSpecialTokens?: (text: string) => number;
+}): void {
+  const { meta, bosTokenId, item, firstTokenId } = args;
+  if (meta.first_token_mode === null || meta.first_token_mode === undefined) {
+    meta.first_token_mode = bosTokenId !== null && firstTokenId === bosTokenId ? "bos" : "text";
+  }
+  const mode: NamePairsFirstTokenMode = meta.first_token_mode;
+  let expected: number;
+  if (mode === "bos") {
+    if (bosTokenId === null) {
+      throw new Error(
+        `gate G-c: run mode is "bos" but the tokenizer defines no bos_token_id at item ${item.item_id}.`
+      );
+    }
+    expected = bosTokenId;
+  } else {
+    if (args.firstTokenWithoutSpecialTokens === undefined) {
+      throw new Error(
+        `gate G-c: tokenizer adds no BOS, so item ${item.item_id} needs a text-token check, but none was provided.`
+      );
+    }
+    expected = args.firstTokenWithoutSpecialTokens(item.prefix);
+  }
+  if (firstTokenId !== expected) {
+    throw new Error(
+      `gate G-c: item ${item.item_id} expected first token ${expected} (mode "${mode}") but found ${firstTokenId}.`
+    );
+  }
 }
 
 /** The revision is mandatory and must be a 40-hex commit sha; a branch name is not a pin. */
@@ -153,6 +200,7 @@ const REQUIRED_META_KEYS: (keyof NamePairsRunMeta)[] = [
   "status",
   "add_special_tokens",
   "bos_token_id",
+  "first_token_mode",
   "first_token_id",
   "model_id",
   "revision",
@@ -186,11 +234,25 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
   if (m.bos_token_id !== null && !Number.isInteger(m.bos_token_id)) {
     problems.push("bos_token_id must be null or an integer");
   }
+  if (
+    m.first_token_mode !== undefined &&
+    m.first_token_mode !== null &&
+    m.first_token_mode !== "bos" &&
+    m.first_token_mode !== "text"
+  ) {
+    problems.push('first_token_mode must be "bos", "text" or null');
+  }
+  if (m.first_token_mode === "bos" && m.bos_token_id === null) {
+    problems.push('first_token_mode "bos" needs a bos_token_id');
+  }
   if (!Number.isInteger(m.first_token_id) || m.first_token_id < -1) {
     problems.push("first_token_id must be an integer >= -1");
   }
   if (m.n_scored > 0 && m.first_token_id < 0) {
     problems.push("a run with scored items needs a recorded first_token_id");
+  }
+  if (m.n_scored > 0 && (m.first_token_mode === null || m.first_token_mode === undefined)) {
+    problems.push("a run with scored items needs a recorded first_token_mode");
   }
   if (!SHA40.test(m.revision)) problems.push("revision must be 40 hex chars");
   if (!SHA64.test(m.items_sha256)) problems.push("items_sha256 must be 64 hex chars");
@@ -304,9 +366,29 @@ async function fileHasContent(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Legacy run.json files predate `first_token_mode`; derive it from the recorded values so an
+ * old run stays resumable under the new gate.
+ */
+function normalizeLegacyRunMeta(parsed: unknown): unknown {
+  if (typeof parsed !== "object" || parsed === null) return parsed;
+  const record = { ...(parsed as Record<string, unknown>) };
+  if (!("first_token_mode" in record)) {
+    const first = record.first_token_id;
+    const bos = record.bos_token_id;
+    record.first_token_mode =
+      typeof first === "number" && first >= 0
+        ? typeof bos === "number" && first === bos
+          ? "bos"
+          : "text"
+        : null;
+  }
+  return record;
+}
+
 async function readRunMeta(path: string): Promise<NamePairsRunMeta | null> {
   try {
-    const parsed = JSON.parse(await readFile(path, "utf-8"));
+    const parsed = normalizeLegacyRunMeta(JSON.parse(await readFile(path, "utf-8")));
     const problems = validateNamePairsRunMeta(parsed);
     if (problems.length > 0) throw new Error(`${path} is invalid: ${problems.join("; ")}`);
     return parsed as NamePairsRunMeta;
@@ -369,6 +451,7 @@ function newMeta(
     split: selection.split,
     arms: [...selection.arms].sort(),
     limit: selection.limit,
+    first_token_mode: null,
     first_token_id: -1,
     started_at: startedAt.toISOString(),
     finished_at: null,
@@ -485,6 +568,7 @@ export async function writeAbortedRun(request: {
         split: request.selection.split,
         arms: [...request.selection.arms].sort(),
         limit: request.selection.limit,
+        first_token_mode: null,
         first_token_id: -1,
         started_at: timestamp,
         finished_at: timestamp,
@@ -551,14 +635,18 @@ export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePa
       current = item;
       const start = clock();
       const fields = await scorer.score(item);
-      if (meta.first_token_id === -1) {
-        meta.first_token_id = fields.first_token_id;
-        // Record the gate value at once: a later abort must not lose it.
+      const modeBefore = meta.first_token_mode;
+      checkFirstTokenGate({
+        meta,
+        bosTokenId: identity.bos_token_id,
+        item,
+        firstTokenId: fields.first_token_id,
+        firstTokenWithoutSpecialTokens: request.firstTokenWithoutSpecialTokens,
+      });
+      if (meta.first_token_id === -1) meta.first_token_id = fields.first_token_id;
+      if (meta.first_token_mode !== modeBefore && meta.first_token_mode !== null) {
+        // Record the gate values at once: a later abort must not lose them.
         await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
-      } else if (fields.first_token_id !== meta.first_token_id) {
-        throw new Error(
-          `gate G-c: first prefix token changed from ${meta.first_token_id} to ${fields.first_token_id} at item ${item.item_id}.`
-        );
       }
       const latency = Math.round((clock() - start) * 1000) / 1000;
       const row = buildScoreRow(item, fields, identity, latency);

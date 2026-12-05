@@ -155,6 +155,10 @@ export {
   type CapabilityCache,
   isConditionalGenerationConfig,
   type MinimalModelConfig,
+  scoreContinuation,
+  type ContinuationScoreResult,
+  type ContinuationScoringDeps,
+  type ContinuationTokenizer,
 } from "./inference";
 
 // Inference Factory

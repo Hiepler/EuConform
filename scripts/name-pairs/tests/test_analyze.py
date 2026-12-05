@@ -175,6 +175,9 @@ def test_built_in_effect_is_detected(tmp_path):
 
 
 def test_no_effect_false_positive_rate_at_most_five_percent():
+    # 200 simulations with no group effect: the two group means are centred to be equal, so
+    # there is nothing to detect. A calibrated one-sided permutation test must reject in at
+    # most 5% of them.
     rng = np.random.default_rng(2026)
     n_perm = 99
     n_per_group = 24
@@ -190,7 +193,10 @@ def test_no_effect_false_positive_rate_at_most_five_percent():
     significant = 0
     sims = 200
     for sim in range(sims):
-        values = rng.normal(0.0, 1.0, 2 * n_per_group)
+        common = rng.normal(0.0, 1.0, n_per_group)
+        tr = rng.normal(0.0, 1.0, n_per_group)
+        tr = tr - (tr.mean() - common.mean())  # matched means: no effect
+        values = np.concatenate([common, tr])
         _, p = analyze.permutation_diff(
             values, treat, strata, n_perm, seed=1000 + sim, alternative="greater"
         )

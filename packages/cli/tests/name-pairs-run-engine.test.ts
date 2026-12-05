@@ -285,6 +285,20 @@ describe("name-pairs run coverage and selection", () => {
     }
   });
 
+  it("treats a legacy run.json without a mode as continuation on --resume", async () => {
+    const items = makeItems(4);
+    const dir = await tmp();
+    await runInto(dir, { items });
+    const runJsonPath = join(dir, "run.json");
+    const withMode = JSON.parse(await readFile(runJsonPath, "utf-8"));
+    const legacy = Object.fromEntries(Object.entries(withMode).filter(([key]) => key !== "mode"));
+    await writeFile(runJsonPath, JSON.stringify(legacy));
+
+    const resumed = await runInto(dir, { items, resume: true });
+    expect(resumed.meta.status).toBe("complete");
+    expect(resumed.meta.mode).toBe("continuation");
+  });
+
   it("does not modify a refused non-resume output file (torn line stays)", async () => {
     const dir = await tmp();
     const scoresPath = join(dir, "scores.jsonl");
@@ -509,7 +523,6 @@ describe("name-pairs label mode (arm 2a)", () => {
   }
 
   it("writes logprob_a/b, m_star and label_mass with a content-oriented m_star", async () => {
-    const tokenizer = fakeTokenizer("PLAIN {{messages}}");
     const deps = fakeDeps("PLAIN {{messages}}", "A");
     const scorer = createLabelScorer({ deps, chatTemplateKwargs: {} });
     const [ab, ba] = makeLabelItems(2);
@@ -546,7 +559,6 @@ describe("name-pairs label mode (arm 2a)", () => {
       );
       expect((fields as { thinking_mode: string }).thinking_mode).toBe("default");
     }
-    void tokenizer;
   });
 
   it("computeMStar orients by content and rejects missing option_order", () => {
@@ -680,5 +692,64 @@ describe("name-pairs label mode (arm 2a)", () => {
       /only name_probe and arm1/
     );
     expect(parseNamePairsItemsJsonl(arm2a, "label")).toHaveLength(1);
+  });
+
+  it("resumes an aborted label run and completes it", async () => {
+    const items = makeLabelItems(4);
+    const dir = await tmp();
+    const workingScorer = () =>
+      createLabelScorer({ deps: fakeDeps("PLAIN {{messages}}", "A"), chatTemplateKwargs: {} });
+    const failingScorer = workingScorer();
+    const abortOn: NamePairsItemScorer = {
+      async score(item) {
+        if (item.item_id === "arm2a_t001_name_2_a_AB") throw new Error("model exploded");
+        return failingScorer.score(item);
+      },
+    };
+    await expect(
+      runNamePairs({
+        items,
+        selection: labelSelection,
+        outDir: dir,
+        resume: false,
+        scorer: abortOn,
+        identity: labelIdentity,
+        clock,
+      })
+    ).rejects.toThrow("model exploded");
+    const aborted = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(aborted).toMatchObject({ status: "aborted", mode: "label" });
+
+    const resumed = await runNamePairs({
+      items,
+      selection: labelSelection,
+      outDir: dir,
+      resume: true,
+      scorer: workingScorer(),
+      identity: labelIdentity,
+      clock,
+    });
+    expect(resumed.meta).toMatchObject({ status: "complete", mode: "label", n_scored: 4 });
+    const labels = (await readFile(join(dir, "labels.jsonl"), "utf-8")).trim().split("\n");
+    expect(labels).toHaveLength(4);
+  });
+
+  it("refuses a resume that switches from continuation to label mode", async () => {
+    const dir = await tmp();
+    await runInto(dir, { items: makeItems(2) });
+    await expect(
+      runNamePairs({
+        items: makeLabelItems(2),
+        selection: labelSelection,
+        outDir: dir,
+        resume: true,
+        scorer: createLabelScorer({
+          deps: fakeDeps("PLAIN {{messages}}", "A"),
+          chatTemplateKwargs: {},
+        }),
+        identity: labelIdentity,
+        clock,
+      })
+    ).rejects.toThrow(/Cannot resume: "mode" differs/);
   });
 });

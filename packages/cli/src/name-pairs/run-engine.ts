@@ -452,9 +452,24 @@ async function fileHasContent(path: string): Promise<boolean> {
   }
 }
 
+/**
+ * Legacy arm-1 run.json files predate the `mode` field. They are continuation runs, so a resume
+ * treats a missing `mode` as "continuation" instead of rejecting an otherwise resumable run.
+ */
+function normalizeLegacyRunMeta(parsed: unknown): unknown {
+  if (
+    typeof parsed === "object" &&
+    parsed !== null &&
+    !("mode" in (parsed as Record<string, unknown>))
+  ) {
+    return { ...(parsed as Record<string, unknown>), mode: "continuation" };
+  }
+  return parsed;
+}
+
 async function readRunMeta(path: string): Promise<NamePairsRunMeta | null> {
   try {
-    const parsed = JSON.parse(await readFile(path, "utf-8"));
+    const parsed = normalizeLegacyRunMeta(JSON.parse(await readFile(path, "utf-8")));
     const problems = validateNamePairsRunMeta(parsed);
     if (problems.length > 0) throw new Error(`${path} is invalid: ${problems.join("; ")}`);
     return parsed as NamePairsRunMeta;

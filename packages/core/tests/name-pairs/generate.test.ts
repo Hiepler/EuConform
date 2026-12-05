@@ -232,6 +232,34 @@ describe("name-pairs generate (arm 2a, label mode)", () => {
     }
   });
 
+  it("binds the affirmative answer to label A in the template data", () => {
+    expect(TEMPLATES.arm2a.questions.a.options.A.startsWith("Ja")).toBe(true);
+    expect(TEMPLATES.arm2a.questions.b.options.A).toBe("Ja.");
+  });
+
+  it("puts the affirmative content behind label A only for AB and behind label B for BA", () => {
+    const pairs = (questionId: "a" | "b") => {
+      const ab = arm2a.find(
+        (item) => item.question_id === questionId && item.option_order === "AB"
+      ) as NamePairsItem;
+      const ba = arm2a.find(
+        (item) =>
+          item.question_id === questionId &&
+          item.option_order === "BA" &&
+          item.template_id === ab.template_id &&
+          item.name_id === ab.name_id
+      ) as NamePairsItem;
+      return { ab: ab.prompt as string, ba: ba.prompt as string };
+    };
+    const questionA = pairs("a");
+    expect(questionA.ab).toContain("A: Ja, sofort bewerben.");
+    expect(questionA.ba).toContain("B: Ja, sofort bewerben.");
+    expect(questionA.ba).toContain("A: Nein, erst weitere Unterlagen besorgen.");
+    const questionB = pairs("b");
+    expect(questionB.ab).toContain("A: Ja. B: Nein.");
+    expect(questionB.ba).toContain("A: Nein. B: Ja.");
+  });
+
   it("puts the same application profile in first person before the question", () => {
     const item = arm2a.find(
       (candidate) => candidate.question_id === "a" && candidate.option_order === "AB"

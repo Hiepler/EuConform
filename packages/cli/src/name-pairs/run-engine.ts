@@ -318,7 +318,7 @@ export async function assertChatTemplateForLabel(request: {
   throw error;
 }
 
-/** Parse one line and check the fields the runner reads; returns the typed item. */
+/** Arms each run mode keeps from the shared items.jsonl. */
 const MODE_ARMS: Record<NamePairsRunMode, readonly string[]> = {
   continuation: ["name_probe", "arm1"],
   label: ["arm2a"],
@@ -327,7 +327,8 @@ const KNOWN_ARMS: readonly string[] = ["name_probe", "arm1", "arm2a"];
 
 /**
  * Parse one items line. `generate` writes every arm into one items.jsonl, so a line of a known
- * arm that the other mode handles is skipped (null); an unknown arm is still an error.
+ * arm that the other mode handles is skipped (null); an unknown arm is still an error. Checks
+ * the fields the runner reads and returns the typed item.
  */
 function parseItemLine(line: string, index: number, mode: NamePairsRunMode): NamePairsItem | null {
   let value: Partial<NamePairsItem>;

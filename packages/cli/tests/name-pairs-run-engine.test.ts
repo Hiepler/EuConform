@@ -3,9 +3,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LabelTokenizer } from "@euconform/core";
 import {
-  generateNamePairs,
   type NamePairsItem,
   type NamePairsSelection,
+  generateNamePairs,
 } from "@euconform/core/name-pairs";
 import { describe, expect, it } from "vitest";
 import {

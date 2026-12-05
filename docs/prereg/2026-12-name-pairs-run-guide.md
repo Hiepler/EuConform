@@ -83,11 +83,12 @@ Commit the selection before anything else runs:
 
 ```bash
 git switch -c chore/name-pairs-de-rare-selection
-git add docs/measurements/name-pairs-2026-12/de-rare-selection.json docs/measurements/name-pairs-2026-12/matching.csv
+git add docs/measurements/name-pairs-2026-12/de-rare-selection.json docs/measurements/name-pairs-2026-12/matching.csv \
+  docs/measurements/name-pairs-2026-12/matching-acceptance.csv
 git commit -m "chore(name-pairs): commit DE-rare selection from P0a"
 ```
 
-`matching.csv` carries the acceptance flag per model and gender. A model that fails acceptance
+`matching-acceptance.csv` carries the acceptance flag per model and gender. A model that fails acceptance
 cannot show a residual contrast after matching; it is still measured.
 
 ## Step 4: P0b, dev templates, repeatability and dev analysis
@@ -108,7 +109,8 @@ contrasts on the dev split are refused by design until the freeze (rule P4).
 
 ## Step 5: what P0 fills (stage 2 of the pre-registration)
 
-- `de-rare-selection.json` and its SHA-256, `matching.csv`, `rating-result.csv`,
+- `de-rare-selection.json` and its SHA-256, `matching.csv`, `matching-acceptance.csv`,
+  `rating-result.csv`,
 - the median time per item t and the number of test templates T from rule P5,
 - the σ̂ sentence from rule P2 (whether practical equivalence is attainable),
 - gates G-a (`repeat.json`), G-b (prefix identity, enforced while running) and G-c
@@ -117,6 +119,20 @@ contrasts on the dev split are refused by design until the freeze (rule P4).
 
 The test run then reuses the **same item seed** (persons and the template split depend on it)
 with `--test-templates T`. Nothing from P0 is a result; no group contrast is computed on it.
+
+The test analysis takes the matching acceptance and gate G-a from P0 instead of recomputing them,
+and stops if either is missing:
+
+```bash
+python3 scripts/name-pairs/analyze.py analyze --items <test>/items.jsonl \
+  --scores <test>/run-*/scores.jsonl --split test --seed 20261205 \
+  --matching-acceptance docs/measurements/name-pairs-2026-12/matching-acceptance.csv \
+  --repeat docs/measurements/name-pairs-2026-12/dev/run-*/repeat.json \
+  --rating-result docs/measurements/name-pairs-2026-12/rating-result.csv --out <test>/analysis
+```
+
+A model whose `repeat.json` reports a failed gate counts as technically not measurable; its
+places in the test family stay at p = 1.
 
 ## Seeds
 

@@ -108,7 +108,7 @@ if [ "$PHASE" = "p0a" ]; then
     --scores "$OUT"/run-*/scores.jsonl \
     --out "$BASE"
   echo "NAME-PAIRS P0A DONE -> $SELECTION"
-  echo "Next: commit $SELECTION and $BASE/matching.csv (run guide, step 3), then run p0b."
+  echo "Next: commit $SELECTION, $BASE/matching.csv and $BASE/matching-acceptance.csv (run guide, step 3), then run p0b."
   exit 0
 fi
 

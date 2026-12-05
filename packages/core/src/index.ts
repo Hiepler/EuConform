@@ -155,6 +155,10 @@ export {
   type CapabilityCache,
   isConditionalGenerationConfig,
   type MinimalModelConfig,
+  selectModelLoader,
+  GEMMA4_CONDITIONAL_ARCHITECTURE,
+  type ModelLoaderConfig,
+  type ModelLoaderKind,
 } from "./inference";
 
 // Inference Factory

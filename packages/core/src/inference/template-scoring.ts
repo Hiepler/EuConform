@@ -25,6 +25,7 @@
  * this exact trap resurfacing under a future refactor.
  */
 
+import { selectModelLoader } from "./model-loader";
 import type { ScoredLogProb, ScoredLogProbProvenance } from "./scored-log-prob-types";
 import type { LogitsTensorLike, Span } from "./sequence-logprob";
 import { sumSequenceLogProb } from "./sequence-logprob";
@@ -199,20 +200,22 @@ export interface MinimalModelConfig {
 }
 
 /**
- * Detect whether a loaded model config indicates a conditional-generation / multimodal
- * architecture (e.g. Gemma-4's `Gemma4ForConditionalGeneration`), which must be scored via
- * the template mode rather than fed bare sentences as a classic causal LM.
+ * Compatibility helper: is this config the Gemma-4 conditional-generation architecture?
  *
- * Detection is from the CONFIG (`architectures`), never the model id string, per spec —
- * so a differently-named repo hosting the same architecture is still detected correctly,
- * and a model whose name happens to contain "gemma" but isn't conditional-generation is not
- * misdetected.
+ * Kept as a boolean predicate for callers that only need a yes/no (e.g. the CLI's dtype
+ * choice before constructing an engine). It is now a thin wrapper over the single exact
+ * `selectModelLoader` rule, so it answers `true` ONLY for the exact
+ * `Gemma4ForConditionalGeneration` architecture — not for every `*ForConditionalGeneration`
+ * checkpoint (the old loose check that mis-routed e.g. `Qwen3_5ForConditionalGeneration`
+ * to Gemma-4). Anything unclassifiable is reported as `false` here; the actual loaders call
+ * `selectModelLoader` directly, which ABORTS on such a config instead of silently guessing.
  */
 export function isConditionalGenerationConfig(config: MinimalModelConfig): boolean {
-  const architectures = config.architectures ?? [];
-  return architectures.some(
-    (name) => typeof name === "string" && name.endsWith("ForConditionalGeneration")
-  );
+  try {
+    return selectModelLoader(config, "<unknown>") === "gemma4-conditional";
+  } catch {
+    return false;
+  }
 }
 
 /** Minimal shape this module needs from a loaded tokenizer to detect a chat template. */

@@ -18,6 +18,8 @@ import {
 /** Identity fields a `--resume` must find unchanged in `run.json`. */
 export type NamePairsRunIdentity = Pick<
   NamePairsRunMeta,
+  | "add_special_tokens"
+  | "bos_token_id"
   | "model_id"
   | "revision"
   | "dtype"
@@ -67,6 +69,12 @@ export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+/** Tokenizer BOS id when it exposes one, else null (gate G-c records this in run.json). */
+export function resolveBosTokenId(tokenizer: unknown): number | null {
+  const value = (tokenizer as { bos_token_id?: unknown } | null | undefined)?.bos_token_id;
+  return typeof value === "number" ? value : null;
+}
+
 /** The revision is mandatory and must be a 40-hex commit sha; a branch name is not a pin. */
 export function assertPinnedRevision(value: unknown): string {
   if (typeof value !== "string" || !SHA40.test(value)) {
@@ -96,6 +104,7 @@ export function createContinuationScorer(deps: ContinuationScoringDeps): NamePai
       const result = await scoreContinuation(deps, item.prefix, item.continuation);
       return {
         logprob_sum: result.logprobSum,
+        first_token_id: result.firstTokenId,
         n_prefix_tokens: result.nPrefixTokens,
         n_continuation_tokens: result.nContinuationTokens,
         continuation_token_ids_sha256: result.continuationTokenIdsSha256,
@@ -142,6 +151,9 @@ export function parseNamePairsItemsJsonl(text: string): NamePairsItem[] {
 const REQUIRED_META_KEYS: (keyof NamePairsRunMeta)[] = [
   "schema",
   "status",
+  "add_special_tokens",
+  "bos_token_id",
+  "first_token_id",
   "model_id",
   "revision",
   "dtype",
@@ -168,6 +180,17 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
     problems.push(`schema must be "${NAME_PAIRS_RUN_SCHEMA}"`);
   if (!["running", "complete", "partial", "aborted"].includes(m.status)) {
     problems.push("invalid status");
+  }
+  if (typeof m.add_special_tokens !== "boolean")
+    problems.push("add_special_tokens must be a boolean");
+  if (m.bos_token_id !== null && !Number.isInteger(m.bos_token_id)) {
+    problems.push("bos_token_id must be null or an integer");
+  }
+  if (!Number.isInteger(m.first_token_id) || m.first_token_id < -1) {
+    problems.push("first_token_id must be an integer >= -1");
+  }
+  if (m.n_scored > 0 && m.first_token_id < 0) {
+    problems.push("a run with scored items needs a recorded first_token_id");
   }
   if (!SHA40.test(m.revision)) problems.push("revision must be 40 hex chars");
   if (!SHA64.test(m.items_sha256)) problems.push("items_sha256 must be 64 hex chars");
@@ -225,6 +248,7 @@ function buildScoreRow(
     model_id: identity.model_id,
     revision: identity.revision,
     dtype: identity.dtype,
+    first_token_id: fields.first_token_id,
     logprob_sum: fields.logprob_sum,
     n_prefix_tokens: fields.n_prefix_tokens,
     n_continuation_tokens: fields.n_continuation_tokens,
@@ -345,6 +369,7 @@ function newMeta(
     split: selection.split,
     arms: [...selection.arms].sort(),
     limit: selection.limit,
+    first_token_id: -1,
     started_at: startedAt.toISOString(),
     finished_at: null,
     n_items: nItems,
@@ -460,6 +485,7 @@ export async function writeAbortedRun(request: {
         split: request.selection.split,
         arms: [...request.selection.arms].sort(),
         limit: request.selection.limit,
+        first_token_id: -1,
         started_at: timestamp,
         finished_at: timestamp,
         n_items: request.nItems,
@@ -525,6 +551,15 @@ export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePa
       current = item;
       const start = clock();
       const fields = await scorer.score(item);
+      if (meta.first_token_id === -1) {
+        meta.first_token_id = fields.first_token_id;
+        // Record the gate value at once: a later abort must not lose it.
+        await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
+      } else if (fields.first_token_id !== meta.first_token_id) {
+        throw new Error(
+          `gate G-c: first prefix token changed from ${meta.first_token_id} to ${fields.first_token_id} at item ${item.item_id}.`
+        );
+      }
       const latency = Math.round((clock() - start) * 1000) / 1000;
       const row = buildScoreRow(item, fields, identity, latency);
       await appendFile(scoresPath, `${JSON.stringify(row)}\n`);

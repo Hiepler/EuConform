@@ -10,6 +10,7 @@ import { describe, expect, it } from "vitest";
 import {
   type NamePairsRunIdentity,
   createContinuationScorer,
+  resolveBosTokenId,
   runNamePairs,
   sha256Hex,
 } from "../src/name-pairs/run-engine";
@@ -44,6 +45,8 @@ async function scoreFifty(outDir: string): Promise<number[]> {
   const loaded = await loadModel({ modelId: MODEL_ID, revision, dtype: DTYPE });
   const list = items();
   const identity: NamePairsRunIdentity = {
+    add_special_tokens: true,
+    bos_token_id: resolveBosTokenId(loaded.deps.tokenizer),
     model_id: MODEL_ID,
     revision,
     dtype: DTYPE,

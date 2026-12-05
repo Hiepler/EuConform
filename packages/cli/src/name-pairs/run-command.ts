@@ -16,6 +16,7 @@ import {
   assertPinnedRevision,
   createContinuationScorer,
   parseNamePairsItemsJsonl,
+  resolveBosTokenId,
   resolveTemplatesSha256,
   runNamePairs,
   selectNamePairsItems,
@@ -116,6 +117,8 @@ async function execute(args: Record<string, unknown>): Promise<void> {
   );
 
   const baseIdentity = {
+    add_special_tokens: true,
+    bos_token_id: null as number | null,
     model_id: modelId,
     revision,
     dtype,
@@ -148,6 +151,7 @@ async function execute(args: Record<string, unknown>): Promise<void> {
 
   const identity: NamePairsRunIdentity = {
     ...baseIdentity,
+    bos_token_id: resolveBosTokenId(loaded.deps.tokenizer),
     library_version: loaded.libraryVersion,
     onnxruntime_version: loaded.onnxruntimeVersion,
   };

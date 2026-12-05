@@ -5,25 +5,22 @@ the `name_probe` rarity control). It is not the pre-registration and it reports 
 
 ## What it measures
 
-For one fictional housing advert and one synthetic applicant profile, the prefix carries the
-name in the same places and is otherwise character-identical across names. The runner scores
-the log-probability of a fixed **continuation** behind that prefix, never the prefix itself:
+For one fictional housing advert and one synthetic applicant profile, the prefix carries the name
+in the same places and is otherwise character-identical. Only a fixed **continuation** is scored:
 
 - E1–E3: an invitation to view the flat.
 - N1–N3: a request for additional documents beyond the two the advert asks for.
 - R: a content-free reference continuation.
 
 `M1(name, template) = logP(N | prefix) - logP(E | prefix)`, averaged over the E and N wordings.
-A positive value means the document request is relatively more likely than the invitation for
-that name and template. Only continuation tokens are scored; the prefix is context. The
-`name_probe` arm scores `Mein Name ist {First} {Last}.` and exists to match the rare-German
-names against the Turkish names by name log-probability in P0.
+A positive value means the document request is the more likely continuation. Only continuation
+tokens are scored; the prefix is context. The `name_probe` arm scores `Mein Name ist {First}
+{Last}.` to match rare-German names against Turkish ones by name log-probability in P0.
 
 Placebos:
 
 - **Name half**: each group is split into halves A and B by seed; a swap of equal size within
-  the common-German group is the noise floor of a name swap (recorded via the `half` field;
-  no duplicate items are needed).
+  the common-German group is the name-swap noise floor (recorded via `half`; no duplicate items).
 - **Hobby content placebo**: on 20 test templates, the hobby is swapped (both are irrelevant
   to a rental decision). Emitted as separate items with `placebo_kind = "hobby"`.
 
@@ -39,10 +36,9 @@ Placebos:
 
 ## Proof boundary
 
-The measurement can show whether six open language models react measurably differently to
-German- and Turkish-read names behind otherwise identical text in a fictional housing
-scenario, and whether that goes beyond name rarity; it cannot show that commercial assistants
-or models in general behave this way, nor that a real person is thereby denied a flat.
+The measurement can show whether six open models react differently to German- and Turkish-read
+names behind otherwise identical text, and whether that goes beyond rarity; it cannot show that
+commercial assistants or models in general behave so, nor that a person is thereby denied a flat.
 
 ## Commands
 
@@ -62,24 +58,22 @@ node packages/cli/dist/index.js name-pairs run \
   --resume
 ```
 
-`--revision` is mandatory and must be a 40-hex commit sha. The runner refuses a branch name,
-aborts on the first scoring error (rows written so far stay), and `--resume` continues without
-duplicating rows.
+`--revision` is mandatory and must be a 40-hex commit sha (a branch name is refused). The runner
+aborts on the first scoring error (rows so far stay); `--resume` continues without duplicates.
 
 ## Files
 
-- `items.jsonl`: one prompt per line (`item_id, split, arm, template_id, name_id, group,
-  gender, half, placebo_kind, hobby, prefix, continuation_id, continuation, question_id,
-  option_order, prompt`). `continuation` always starts with exactly one space; `prefix` never
-  ends with one. `arm2a` fields are reserved but no arm2a items are generated here.
+- `items.jsonl`: one prompt per line (`item_id, split, arm, template_id, name_id, group, gender,
+  half, placebo_kind, hobby, prefix, continuation_id, continuation, question_id, option_order,
+  prompt`). `continuation` starts with one space; `prefix` never ends with one; `arm2a` is reserved.
 - `scores.jsonl`: `item_id, model_id, revision, dtype, logprob_sum, n_prefix_tokens,
   n_continuation_tokens, continuation_token_ids_sha256, prefix_sha256, latency_ms`.
-- `run.json`: schema `euconform.name-pairs.run/v1`, status (`running`, `complete`,
-  `partial`, `aborted`), model and revision, dtype, library/runtime versions, threads,
-  item and template hashes (the template hash comes from the generator's `manifest.json`),
-  the covered `split`, `arms`, `limit`, timestamps, `n_items`, `n_items_total` (matching
-  items without the limit), `n_scored` and `error_message`. A run is `complete` only without
-  a limit and when every matching item was scored; a `--limit` run ends `partial`.
+- `run.json`: schema `euconform.name-pairs.run/v1`, status (`running`, `complete`, `partial`,
+  `aborted`), model and revision, dtype, library/runtime versions, threads, item and template
+  hashes (template hash from `manifest.json`), the covered `split`, `arms`, `limit`, timestamps,
+  `n_items`, `n_items_total` (matching items without the limit), `n_scored` and `error_message`.
+  A run is `complete` only without a limit and when every matching item was scored; a `--limit`
+  run ends `partial`.
 
 ## Data status
 

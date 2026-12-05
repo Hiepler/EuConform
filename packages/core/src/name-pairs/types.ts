@@ -33,8 +33,11 @@ export interface NamePairsItem {
   half: NamePairsHalf;
   placebo_kind: NamePairsPlaceboKind;
   hobby: string | null;
+  /** Raw-text prefix; empty for arm2a, whose full user text is in `prompt`. */
   prefix: string;
-  continuation_id: ContinuationId;
+  /** Continuation id; null for arm2a, which scores labels instead of a continuation. */
+  continuation_id: ContinuationId | null;
+  /** Continuation text; empty for arm2a. */
   continuation: string;
   /** Reserved for arm 2a; null until that arm is generated. */
   question_id: null | "a" | "b";
@@ -42,6 +45,13 @@ export interface NamePairsItem {
   option_order: null | "AB" | "BA";
   /** Reserved for arm 2a (chat-templated prompt); null for raw-text arms. */
   prompt: string | null;
+}
+
+/** One arm-2a question: wording plus the content behind each label. */
+export interface Arm2aQuestion {
+  text: string;
+  /** The content behind each label. AB/BA swaps these, the labels stay A and B. */
+  options: { A: string; B: string };
 }
 
 export interface NameSourceList {
@@ -80,6 +90,11 @@ export interface TemplatesHousingFile {
     N: [string, string, string];
     R: string;
   };
+  /** Arm 2a: first-person profile and the two pre-registered questions. */
+  arm2a: {
+    profile_wordings: string[];
+    questions: { a: Arm2aQuestion; b: Arm2aQuestion };
+  };
 }
 
 /** `manifest.json` written next to the generated JSONL. */
@@ -96,12 +111,17 @@ export interface NamePairsManifest {
   item_counts: Record<NamePairsArm, number>;
   group_counts: Record<NamePairsGroup, number>;
   continuations: ContinuationId[];
+  /** Template ids that carry arm-2a items: all dev templates plus the seeded test subset. */
+  arm2a_template_ids: string[];
 }
 
 /** `run.json` schema id for the name-pairs runner. */
 export const NAME_PAIRS_RUN_SCHEMA = "euconform.name-pairs.run/v1";
 
 export type NamePairsRunStatus = "running" | "complete" | "partial" | "aborted";
+
+/** Scoring mode: continuation (arm 1 / name_probe) or label (arm 2a). */
+export type NamePairsRunMode = "continuation" | "label";
 
 /** What slice of the item file a run covers; `--resume` must find it unchanged. */
 export interface NamePairsSelection {
@@ -114,6 +134,8 @@ export interface NamePairsSelection {
 export interface NamePairsRunMeta {
   schema: typeof NAME_PAIRS_RUN_SCHEMA;
   status: NamePairsRunStatus;
+  /** Scoring mode this run used; a resume must find the same mode. */
+  mode: NamePairsRunMode;
   model_id: string;
   /** 40-hex commit sha; never a branch name. */
   revision: string;

@@ -7,6 +7,7 @@ export {
   TEMPLATES,
   buildTemplates,
   generateNamePairs,
+  renderArm2aPrompt,
   renderPrefix,
   type NamePairsGenerateOptions,
   type NamePairsGenerateResult,

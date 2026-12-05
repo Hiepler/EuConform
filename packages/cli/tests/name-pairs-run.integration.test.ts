@@ -44,6 +44,7 @@ async function scoreFifty(outDir: string): Promise<number[]> {
   const loaded = await loadModel({ modelId: MODEL_ID, revision, dtype: DTYPE });
   const list = items();
   const identity: NamePairsRunIdentity = {
+    mode: "continuation",
     model_id: MODEL_ID,
     revision,
     dtype: DTYPE,

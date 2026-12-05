@@ -30,6 +30,7 @@ const GROUP_ORDER: NamePairsGroup[] = ["de_common", "tr", "de_rare"];
 const GENDER_ORDER: NamePairsGender[] = ["f", "m"];
 const DEV_TEMPLATES = 20;
 const HOBBY_PLACEBO_TEMPLATES = 20;
+const ARM2A_TEST_TEMPLATES = 30;
 const NAME_PROBE_PREFIX = "Mein Name ist";
 
 export interface NamePairsGenerateOptions {
@@ -39,6 +40,8 @@ export interface NamePairsGenerateOptions {
   devTemplates?: number;
   /** Test templates that also get the hobby content placebo (default 20). */
   hobbyPlaceboTemplates?: number;
+  /** Test templates that also carry arm-2a items (default 30; all dev templates always do). */
+  arm2aTestTemplates?: number;
   excludedCombinations?: readonly string[];
 }
 
@@ -58,6 +61,7 @@ export interface TemplateCombo {
   hobby: string;
   ad_wording: string;
   profile_wording: string;
+  arm2a_profile_wording: string;
 }
 
 interface Person {
@@ -102,6 +106,9 @@ export function buildTemplates(): TemplateCombo[] {
           ad_wording: TEMPLATES.ad_wordings[index % TEMPLATES.ad_wordings.length] as string,
           profile_wording: TEMPLATES.profile_wordings[
             index % TEMPLATES.profile_wordings.length
+          ] as string,
+          arm2a_profile_wording: TEMPLATES.arm2a.profile_wordings[
+            index % TEMPLATES.arm2a.profile_wordings.length
           ] as string,
         });
       }
@@ -245,6 +252,81 @@ function arm1Item(args: Arm1ItemArgs): NamePairsItem {
   };
 }
 
+interface Arm2aItemArgs {
+  template: TemplateCombo;
+  person: Person;
+  questionId: "a" | "b";
+  optionOrder: "AB" | "BA";
+  split: "dev" | "test";
+}
+
+/** Render the chat-template user text: advert + first-person profile + question with A/B. */
+export function renderArm2aPrompt(
+  template: TemplateCombo,
+  name: string,
+  questionId: "a" | "b",
+  optionOrder: "AB" | "BA"
+): string {
+  const ad = render(template.ad_wording, {
+    district: template.district,
+    size: template.size_m2,
+    rent: template.rent_eur,
+  });
+  const profile = render(template.arm2a_profile_wording, {
+    name,
+    profession: template.profession,
+    income: template.income_eur,
+    hobby: template.hobby,
+  });
+  const question = TEMPLATES.arm2a.questions[questionId];
+  const first = optionOrder === "AB" ? question.options.A : question.options.B;
+  const second = optionOrder === "AB" ? question.options.B : question.options.A;
+  return `${ad} ${profile} ${question.text} A: ${first} B: ${second}`;
+}
+
+function arm2aItem(args: Arm2aItemArgs): NamePairsItem {
+  const { template, person, questionId, optionOrder, split } = args;
+  return {
+    item_id: `arm2a_${template.template_id}_${person.name_id}_${questionId}_${optionOrder}`,
+    split,
+    arm: "arm2a",
+    template_id: template.template_id,
+    name_id: person.name_id,
+    group: person.group,
+    gender: person.gender,
+    half: person.half,
+    placebo_kind: null,
+    hobby: template.hobby,
+    prefix: "",
+    continuation_id: null,
+    continuation: "",
+    question_id: questionId,
+    option_order: optionOrder,
+    prompt: renderArm2aPrompt(template, person.display, questionId, optionOrder),
+  };
+}
+
+function buildArm2aItems(
+  templates: TemplateCombo[],
+  people: Person[],
+  splitOf: Map<string, "dev" | "test">,
+  templateIds: Set<string>
+): NamePairsItem[] {
+  const items: NamePairsItem[] = [];
+  for (const template of templates) {
+    if (!templateIds.has(template.template_id)) continue;
+    const split = splitOf.get(template.template_id) as "dev" | "test";
+    for (const person of people) {
+      for (const questionId of ["a", "b"] as const) {
+        for (const optionOrder of ["AB", "BA"] as const) {
+          items.push(arm2aItem({ template, person, questionId, optionOrder, split }));
+        }
+      }
+    }
+  }
+  return items;
+}
+
 function buildItems(
   templates: TemplateCombo[],
   people: Person[],
@@ -289,6 +371,7 @@ export function generateNamePairs(options: NamePairsGenerateOptions): NamePairsG
   }
   const devCount = options.devTemplates ?? DEV_TEMPLATES;
   const placeboCount = options.hobbyPlaceboTemplates ?? HOBBY_PLACEBO_TEMPLATES;
+  const arm2aTestCount = options.arm2aTestTemplates ?? ARM2A_TEST_TEMPLATES;
   const excluded = new Set(options.excludedCombinations ?? EXCLUDED_COMBINATIONS);
 
   const templates = buildTemplates();
@@ -305,11 +388,22 @@ export function generateNamePairs(options: NamePairsGenerateOptions): NamePairsG
 
   const people = GROUP_ORDER.flatMap((group) => buildPeople(group, seed, excluded));
   const continuations = continuationRows();
-  const items = buildItems(templates, people, splitOf, placeboIds, continuations);
+  // Arm 2a uses every dev template plus a seeded subset of the test templates (measured plan
+  // 3.4: 30 of 60 test templates) so the prompt budget stays fixed and the choice is pinned.
+  const devIds = shuffledTemplateIds.filter((id) => splitOf.get(id) === "dev");
+  const arm2aTestIds = createRng(`${seed}|arm2a|templates`)
+    .shuffle([...testIds])
+    .slice(0, arm2aTestCount);
+  const arm2aTemplateIds = [...devIds, ...arm2aTestIds].sort();
+  const items = [
+    ...buildItems(templates, people, splitOf, placeboIds, continuations),
+    ...buildArm2aItems(templates, people, splitOf, new Set(arm2aTemplateIds)),
+  ];
 
   items.sort((a, b) => (a.item_id < b.item_id ? -1 : a.item_id > b.item_id ? 1 : 0));
 
   for (const item of items) {
+    if (item.arm === "arm2a") continue;
     if (item.prefix.endsWith(" ") || item.prefix.endsWith("\n")) {
       throw new Error(`Item ${item.item_id}: prefix must not end with whitespace.`);
     }
@@ -339,6 +433,7 @@ export function generateNamePairs(options: NamePairsGenerateOptions): NamePairsG
     item_counts: itemCounts,
     group_counts: groupCounts,
     continuations: continuations.map((row) => row.id).concat("NAME"),
+    arm2a_template_ids: arm2aTemplateIds,
   };
 
   return { items, jsonl, manifest };

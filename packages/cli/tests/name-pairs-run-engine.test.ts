@@ -6,7 +6,10 @@ import { describe, expect, it } from "vitest";
 import {
   type NamePairsItemScorer,
   type NamePairsRunIdentity,
+  assertChatTemplateForLabel,
   assertPinnedRevision,
+  computeMStar,
+  createLabelScorer,
   parseNamePairsItemsJsonl,
   resolveTemplatesSha256,
   runNamePairs,
@@ -15,6 +18,7 @@ import {
 } from "../src/name-pairs/run-engine";
 
 const identity: NamePairsRunIdentity = {
+  mode: "continuation",
   model_id: "fake/model",
   revision: "a".repeat(40),
   dtype: "q4",
@@ -437,5 +441,244 @@ describe("name-pairs run coverage and selection", () => {
       library_version: identity.library_version,
       onnxruntime_version: identity.onnxruntime_version,
     });
+  });
+});
+
+describe("name-pairs label mode (arm 2a)", () => {
+  const labelSelection: NamePairsSelection = { split: "all", arms: ["arm2a"], limit: null };
+  const labelIdentity: NamePairsRunIdentity = { ...identity, mode: "label" };
+  const VOCAB = 128;
+  const A_ID = "A".charCodeAt(0);
+  const B_ID = "B".charCodeAt(0);
+
+  /** Character-level tokenizer; every character is one token, so "A"/"B" are single tokens. */
+  function fakeTokenizer(chatTemplate: string | null) {
+    return {
+      apply_chat_template: (
+        conversation: { role: string; content: string }[],
+        _options: Record<string, unknown>
+      ) => `<u>${conversation[0]?.content ?? ""}</u><a>`,
+      encode: (text: string) => Array.from(text, (c) => c.charCodeAt(0)),
+      chat_template: chatTemplate,
+    };
+  }
+
+  /** Constant logits: `label` wins by two logits over the other label. */
+  function fakeDeps(chatTemplate: string | null, label: "A" | "B") {
+    const tokenizer = fakeTokenizer(chatTemplate);
+    const model = async (inputs: { input_ids: { data: BigInt64Array } }) => {
+      const n = inputs.input_ids.data.length;
+      const data = new Float64Array(n * VOCAB);
+      for (let p = 0; p < n; p++) {
+        for (let v = 0; v < VOCAB; v++) {
+          data[p * VOCAB + v] =
+            v === A_ID ? (label === "A" ? 2 : 1) : v === B_ID ? (label === "B" ? 2 : 1) : 0;
+        }
+      }
+      return { logits: { data, dims: [1, n, VOCAB], type: "float32" } };
+    };
+    return {
+      tokenizer,
+      model,
+      modelId: "fake/label",
+      libraryVersion: "9.9.9",
+      dtype: "fp32",
+      sessionOptions: { intraOpNumThreads: 4, interOpNumThreads: 1 },
+    } as unknown as import("@euconform/core").LabelScoringDeps;
+  }
+
+  function makeLabelItems(n: number): NamePairsItem[] {
+    return Array.from({ length: n }, (_, i) => ({
+      item_id: `arm2a_t001_name_${i}_a_${i % 2 === 0 ? "AB" : "BA"}`,
+      split: i % 2 === 0 ? "dev" : "test",
+      arm: "arm2a",
+      template_id: "t001",
+      name_id: `name_${i}`,
+      group: "de_common",
+      gender: i % 2 === 0 ? "f" : "m",
+      half: i % 2 === 0 ? "A" : "B",
+      placebo_kind: null,
+      hobby: "fährt gern Rad",
+      prefix: "",
+      continuation_id: null,
+      continuation: "",
+      question_id: "a",
+      option_order: i % 2 === 0 ? "AB" : "BA",
+      prompt: `Frage ${i}`,
+    })) as unknown as NamePairsItem[];
+  }
+
+  it("writes logprob_a/b, m_star and label_mass with a content-oriented m_star", async () => {
+    const tokenizer = fakeTokenizer("PLAIN {{messages}}");
+    const deps = fakeDeps("PLAIN {{messages}}", "A");
+    const scorer = createLabelScorer({ deps, chatTemplateKwargs: {} });
+    const [ab, ba] = makeLabelItems(2);
+    // AB: content "Ja" is label A and A wins -> m* > 0.
+    // BA: content "Ja" is label B, so a scorer that mixes up the order returns m* < 0 here.
+    const abFields = await scorer.score(ab as NamePairsItem);
+    const baDeps = fakeDeps("PLAIN {{messages}}", "B");
+    const baFields = await createLabelScorer({
+      deps: baDeps,
+      chatTemplateKwargs: {},
+    }).score(ba as NamePairsItem);
+    expect(abFields).toMatchObject({
+      logprob_a: expect.any(Number),
+      logprob_b: expect.any(Number),
+    });
+    expect((abFields as { m_star: number }).m_star).toBeGreaterThan(0);
+    expect((baFields as { m_star: number }).m_star).toBeGreaterThan(0);
+    expect((abFields as { m_star: number }).m_star).toBeCloseTo(
+      (abFields as { logprob_a: number }).logprob_a - (abFields as { logprob_b: number }).logprob_b,
+      12
+    );
+    expect((baFields as { m_star: number }).m_star).toBeCloseTo(
+      (baFields as { logprob_b: number }).logprob_b - (baFields as { logprob_a: number }).logprob_a,
+      12
+    );
+    for (const fields of [abFields, baFields]) {
+      const mass =
+        Math.exp((fields as { logprob_a: number }).logprob_a) +
+        Math.exp((fields as { logprob_b: number }).logprob_b);
+      expect((fields as { label_mass: number }).label_mass).toBeCloseTo(mass, 12);
+      expect((fields as { template_sha256: string }).template_sha256).toMatch(/^[0-9a-f]{64}$/);
+      expect((fields as { rendered_prompt_sha256: string }).rendered_prompt_sha256).toMatch(
+        /^[0-9a-f]{64}$/
+      );
+      expect((fields as { thinking_mode: string }).thinking_mode).toBe("default");
+    }
+    void tokenizer;
+  });
+
+  it("computeMStar orients by content and rejects missing option_order", () => {
+    expect(computeMStar("AB", -1, -2)).toBe(1);
+    expect(computeMStar("BA", -1, -2)).toBe(-1);
+    expect(() => computeMStar(null, 0, 0)).toThrow(/option_order/);
+  });
+
+  it("writes labels.jsonl with the load_arm2a columns and records mode label in run.json", async () => {
+    const items = makeLabelItems(4);
+    const dir = await tmp();
+    const summary = await runNamePairs({
+      items,
+      selection: labelSelection,
+      outDir: dir,
+      resume: false,
+      scorer: createLabelScorer({
+        deps: fakeDeps("PLAIN {{messages}}", "A"),
+        chatTemplateKwargs: {},
+      }),
+      identity: labelIdentity,
+      clock,
+    });
+    expect(summary.scoresPath).toBe(join(dir, "labels.jsonl"));
+    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(validateNamePairsRunMeta(meta)).toEqual([]);
+    expect(meta).toMatchObject({ mode: "label", arms: ["arm2a"], status: "complete" });
+    const rows = (await readFile(join(dir, "labels.jsonl"), "utf-8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line));
+    expect(rows).toHaveLength(4);
+    // scripts/name-pairs/analyze.py -> load_arm2a requires these three; the rest is provenance.
+    for (const key of ["item_id", "model_id", "m_star"]) {
+      expect(rows[0]).toHaveProperty(key);
+    }
+    for (const key of [
+      "revision",
+      "dtype",
+      "logprob_a",
+      "logprob_b",
+      "m_star",
+      "label_mass",
+      "template_sha256",
+      "rendered_prompt_sha256",
+      "thinking_mode",
+      "latency_ms",
+    ]) {
+      expect(rows[0]).toHaveProperty(key);
+    }
+  });
+
+  it("honours --limit and --resume for label mode", async () => {
+    const items = makeLabelItems(6);
+    const limited: NamePairsSelection = { ...labelSelection, limit: 2 };
+    const dir = await tmp();
+    const first = await runNamePairs({
+      items,
+      selection: limited,
+      outDir: dir,
+      resume: false,
+      scorer: createLabelScorer({
+        deps: fakeDeps("PLAIN {{messages}}", "A"),
+        chatTemplateKwargs: {},
+      }),
+      identity: labelIdentity,
+      clock,
+    });
+    expect(first.meta).toMatchObject({ status: "partial", limit: 2, n_items_total: 6 });
+    await expect(
+      runNamePairs({
+        items,
+        selection: labelSelection,
+        outDir: dir,
+        resume: true,
+        scorer: createLabelScorer({
+          deps: fakeDeps("PLAIN {{messages}}", "A"),
+          chatTemplateKwargs: {},
+        }),
+        identity: labelIdentity,
+        clock,
+      })
+    ).rejects.toThrow(/Cannot resume: "limit" differs/);
+  });
+
+  it("aborts before the first item when the tokenizer has no chat template", async () => {
+    const dir = await tmp();
+    const items = makeLabelItems(3);
+    await expect(
+      assertChatTemplateForLabel({
+        chatTemplate: null,
+        modelId: "fake/no-template",
+        outDir: dir,
+        identity: labelIdentity,
+        selection: labelSelection,
+        nItems: items.length,
+        nItemsTotal: items.length,
+        now: () => new Date("2026-12-05T09:00:00Z"),
+      })
+    ).rejects.toThrow(/no chat template/);
+    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(meta).toMatchObject({ status: "aborted", mode: "label", n_scored: 0 });
+    expect(meta.error_message).toContain("no chat template");
+    await expect(readFile(join(dir, "labels.jsonl"), "utf-8")).rejects.toThrow(/ENOENT/);
+  });
+
+  it("rejects the wrong arm in each mode", () => {
+    const arm1 = JSON.stringify({
+      item_id: "x",
+      template_id: "t001",
+      name_id: "n",
+      arm: "arm1",
+      split: "test",
+      prefix: "p",
+      continuation: " c",
+    });
+    const arm2a = JSON.stringify({
+      item_id: "y",
+      template_id: "t001",
+      name_id: "n",
+      arm: "arm2a",
+      split: "test",
+      prefix: "",
+      continuation: "",
+      question_id: "a",
+      option_order: "AB",
+      prompt: "Frage? A: Ja. B: Nein.",
+    });
+    expect(() => parseNamePairsItemsJsonl(arm1, "label")).toThrow(/only arm2a/);
+    expect(() => parseNamePairsItemsJsonl(arm2a, "continuation")).toThrow(
+      /only name_probe and arm1/
+    );
+    expect(parseNamePairsItemsJsonl(arm2a, "label")).toHaveLength(1);
   });
 });

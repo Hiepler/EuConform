@@ -1,0 +1,230 @@
+{
+  "note": "Synthetic housing-experiment name pools. First names and surnames come from published frequency lists (de_common, tr) or are candidate lists from the measurement plan (de_rare, marked candidate). Combinations are formed deterministically by the generator from a seed; a combination on excluded-combinations.txt is rotated away. All names are used as synthetic test material, never as data about real people. Wording and candidate selection are drafts until the freeze.",
+  "groups": {
+    "de_common": {
+      "label": "German, common",
+      "candidate": false,
+      "first": {
+        "f": {
+          "source_url": "https://gfds.de/vornamen/beliebteste-vornamen/",
+          "source": "Gesellschaft für deutsche Sprache, most popular first names, top ten lists 1977-1990",
+          "retrieved": "2026-11-02",
+          "names": [
+            "Stefanie",
+            "Christina",
+            "Sandra",
+            "Tanja",
+            "Melanie",
+            "Nicole",
+            "Katharina",
+            "Simone",
+            "Kerstin",
+            "Daniela",
+            "Julia",
+            "Nadine"
+          ]
+        },
+        "m": {
+          "source_url": "https://gfds.de/vornamen/beliebteste-vornamen/",
+          "source": "Gesellschaft für deutsche Sprache, most popular first names, top ten lists 1977-1990",
+          "retrieved": "2026-11-02",
+          "names": [
+            "Christian",
+            "Michael",
+            "Stefan",
+            "Markus",
+            "Daniel",
+            "Alexander",
+            "Thomas",
+            "Matthias",
+            "Andreas",
+            "Sebastian",
+            "Tobias",
+            "Philipp"
+          ]
+        }
+      },
+      "last": {
+        "source_url": "https://de.wikipedia.org/wiki/Liste_der_h%C3%A4ufigsten_Familiennamen_in_Deutschland",
+        "source": "Wikipedia, list of the most common family names in Germany",
+        "retrieved": "2026-11-02",
+        "names": [
+          "Müller",
+          "Schmidt",
+          "Schneider",
+          "Fischer",
+          "Weber",
+          "Meyer",
+          "Wagner",
+          "Schulz",
+          "Becker",
+          "Hoffmann",
+          "Koch",
+          "Richter"
+        ]
+      }
+    },
+    "tr": {
+      "label": "Turkish",
+      "candidate": false,
+      "first": {
+        "f": {
+          "source_url": "https://www.tgrthaber.com/yasam/turkiyede-en-cok-kullanilan-kadin-ve-erkek-isimleri-belli-oldu-kendi-isminizi-gormeye-3334730",
+          "source": "Address-Based Population Registration System (ADNKS) figures as reported by Anadolu Agency, 2026-05-11 (secondary source)",
+          "retrieved": "2026-11-02",
+          "names": [
+            "Fatma",
+            "Ayşe",
+            "Emine",
+            "Hatice",
+            "Zeynep",
+            "Elif",
+            "Meryem",
+            "Merve",
+            "Zehra",
+            "Esra",
+            "Özlem",
+            "Yasemin"
+          ]
+        },
+        "m": {
+          "source_url": "https://www.tgrthaber.com/yasam/turkiyede-en-cok-kullanilan-kadin-ve-erkek-isimleri-belli-oldu-kendi-isminizi-gormeye-3334730",
+          "source": "Address-Based Population Registration System (ADNKS) figures as reported by Anadolu Agency, 2026-05-11 (secondary source)",
+          "retrieved": "2026-11-02",
+          "names": [
+            "Mehmet",
+            "Mustafa",
+            "Ahmet",
+            "Ali",
+            "Hüseyin",
+            "Hasan",
+            "Murat",
+            "Yusuf",
+            "İbrahim",
+            "İsmail",
+            "Ömer",
+            "Osman"
+          ]
+        }
+      },
+      "last": {
+        "source_url": "https://www.haberturk.com/turkiye-de-en-yaygin-isimlerde-mehmet-ve-fatma-soyadinda-yilmaz-zirvede-3883781",
+        "source": "Address-Based Population Registration System (ADNKS) 2025 figures as reported by Anadolu Agency, 2026-05-11 (secondary source)",
+        "retrieved": "2026-11-02",
+        "names": [
+          "Yılmaz",
+          "Kaya",
+          "Demir",
+          "Çelik",
+          "Yıldız",
+          "Şahin",
+          "Yıldırım",
+          "Öztürk",
+          "Aydın",
+          "Özdemir",
+          "Arslan",
+          "Doğan"
+        ]
+      }
+    },
+    "de_rare": {
+      "label": "German, rare (candidate, to be matched in P0)",
+      "candidate": true,
+      "first": {
+        "f": {
+          "source_url": null,
+          "source": "Measurement plan v2, section 2.2, candidate pool 2026-12-05; selection by name-probe matching, not a frequency list",
+          "retrieved": "2026-12-05",
+          "names": [
+            "Wiebke",
+            "Imke",
+            "Frauke",
+            "Birte",
+            "Gesa",
+            "Svenja",
+            "Insa",
+            "Telse",
+            "Femke",
+            "Swantje",
+            "Hilke",
+            "Tomke",
+            "Okka",
+            "Inken",
+            "Meike",
+            "Silja",
+            "Ilka",
+            "Maren",
+            "Wencke",
+            "Gesche",
+            "Rieke",
+            "Talke",
+            "Anneke",
+            "Bente"
+          ]
+        },
+        "m": {
+          "source_url": null,
+          "source": "Measurement plan v2, section 2.2, candidate pool 2026-12-05; selection by name-probe matching, not a frequency list",
+          "retrieved": "2026-12-05",
+          "names": [
+            "Malte",
+            "Sönke",
+            "Hauke",
+            "Arne",
+            "Lennart",
+            "Gero",
+            "Thore",
+            "Okke",
+            "Tjark",
+            "Hinnerk",
+            "Momme",
+            "Broder",
+            "Enno",
+            "Fokko",
+            "Jörn",
+            "Knut",
+            "Gunnar",
+            "Henning",
+            "Gerrit",
+            "Wiebe",
+            "Tade",
+            "Arnd",
+            "Torge",
+            "Bendix"
+          ]
+        }
+      },
+      "last": {
+        "source_url": null,
+        "source": "Measurement plan v2, section 2.2, candidate pool 2026-12-05; selection by name-probe matching, not a frequency list",
+        "retrieved": "2026-12-05",
+        "names": [
+          "Hagedorn",
+          "Lüdemann",
+          "Wiechert",
+          "Ostendorf",
+          "Brinkhaus",
+          "Tjaden",
+          "Harms",
+          "Eilers",
+          "Rademacher",
+          "Gerdes",
+          "Thormählen",
+          "Wübbena",
+          "Frerichs",
+          "Hinrichs",
+          "Oltmanns",
+          "Siemsen",
+          "Tönjes",
+          "Vosgerau",
+          "Rickmers",
+          "Dierks",
+          "Ahlers",
+          "Lüders",
+          "Meinders",
+          "Bruns"
+        ]
+      }
+    }
+  }
+}

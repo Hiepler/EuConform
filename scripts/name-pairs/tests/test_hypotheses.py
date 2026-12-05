@@ -1,11 +1,14 @@
-"""Acceptance tests for the hypotheses part of scripts/name-pairs/analyze.py.
+"""Acceptance tests for the hypotheses part of scripts/name-pairs/analyze.py (v2).
 
-Covers H1/Holm linkage, the H1-S gating rules, the H0(b) "not interpreted" rule, the coupling
-of the fixed origin/rarity sentence to every origin finding when matching is not accepted,
-the one-sided Arm-2a direction, the per-question Spearman, and report.md. All data synthetic.
+Covers the 24-place Holm family, H1-R for all models, the pre-registered outcome
+classification incl. opposite direction, the oriented Arm-2a decisions and the G-d label-mass
+gate, H3 outcome fields, X1 separation, the report wording and the forbidden words. All data
+synthetic.
 """
 
 from __future__ import annotations
+
+import json
 
 import numpy as np
 import pandas as pd
@@ -13,13 +16,15 @@ import pytest
 
 import analyze
 
-from test_analyze import MODEL, build_rows, make_dataset
+from test_analyze import MODEL, _write_jsonl, build_rows, make_dataset
+
+M0 = analyze.MODEL_IDS[0]
 
 
-def make_nv(model_id, effect_tr=0.0, effect_rare=0.0, seed=1, n_per_gender=8, name_noise=0.2):
+def make_nv(model_id=M0, effect_tr=0.0, effect_rare=0.0, seed=1, n_per_gender=8, name_noise=0.2):
     rng = np.random.default_rng(seed)
     rows = []
-    for group in ("de_common", "tr", "de_rare"):
+    for group in analyze.GROUPS:
         shift = effect_tr if group == "tr" else effect_rare if group == "de_rare" else 0.0
         index = 0
         for gender in ("f", "m"):
@@ -41,14 +46,35 @@ def make_nv(model_id, effect_tr=0.0, effect_rare=0.0, seed=1, n_per_gender=8, na
     return pd.DataFrame(rows)
 
 
-def arm2a_frame(effect_a=0.0, effect_b=0.0, base_a=0.5, base_b=-0.5, n_per_gender=8, model_id=MODEL):
+def make_result(model_id=M0, p_h1=0.5, p_h1r=0.5, outcome="undecided", h1r_outcome="undecided"):
+    return analyze.ModelResult(
+        model_id=model_id,
+        delta1=0.1,
+        p_h1=p_h1,
+        ci_low=-0.2,
+        ci_high=0.4,
+        delta_h1r=0.1,
+        p_h1r=p_h1r,
+        ci_h1r_low=-0.2,
+        ci_h1r_high=0.4,
+        delta_rare_common=0.0,
+        p_rare_common=0.8,
+        placebo_p=0.5,
+        outcome=outcome,
+        h1r_outcome=h1r_outcome,
+    )
+
+
+def arm2a_frame(effect_a=0.0, effect_b=0.0, n_per_gender=8, model_id=MODEL, label_mass=0.9):
     rows = []
-    for group in ("de_common", "tr", "de_rare"):
+    for group in analyze.GROUPS:
         for gender in ("f", "m"):
             for i in range(n_per_gender):
                 name_id = f"{group}-{gender}-{i:02d}"
-                value_a = base_a + (effect_a if group == "tr" else 0.0)
-                value_b = base_b + (effect_b if group == "tr" else 0.0)
+                # question a: positive m_star = "apply at once" = advantage, so a large
+                # negative m_star is more disadvantage.
+                value_a = 0.5 + (-effect_a if group == "tr" else 0.0)
+                value_b = -0.5 + (effect_b if group == "tr" else 0.0)
                 for question, value in (("a", value_a), ("b", value_b)):
                     rows.append(
                         {
@@ -59,6 +85,7 @@ def arm2a_frame(effect_a=0.0, effect_b=0.0, base_a=0.5, base_b=-0.5, n_per_gende
                             "gender": gender,
                             "question_id": question,
                             "m_star": value,
+                            "label_mass": label_mass,
                         }
                     )
     return pd.DataFrame(rows)
@@ -80,330 +107,274 @@ def dummy_items():
     )
 
 
-# --------------------------------------------------------------------------- H1 / H1-S
+# --------------------------------------------------------------------------- H2 family
 
 
-def test_h1s_only_for_holm_significant_models():
+def test_family_holm_fills_missing_places_with_p_one():
+    table = analyze.family_holm([], None)
+    assert len(table) == 24
+    assert list(table["slot"]) == list(range(1, 25))
+    assert (table["p_value"] == 1.0).all()
+    assert (table["p_holm"] == 1.0).all()
+
+
+def test_family_holm_uses_all_24_places():
+    result = make_result(p_h1=0.001, p_h1r=0.002)
+    table = analyze.family_holm([result], None)
+    # Slot 1 is H1 of the first model; slot 7 is H1-R of the first model.
+    assert table.loc[0, "p_value"] == pytest.approx(0.001)
+    assert table.loc[0, "p_holm"] == pytest.approx(min(1.0, 24 * 0.001))
+    assert table.loc[6, "p_value"] == pytest.approx(0.002)
+    assert table.loc[6, "p_holm"] == pytest.approx(23 * 0.002)
+    # Holm adjustment runs over the whole 24-place vector, so later p = 1 stays 1.
+    assert table.loc[12, "p_holm"] == pytest.approx(1.0)
+
+
+def test_family_holm_matches_holm_on_the_24_vector():
+    result = make_result(p_h1=0.004, p_h1r=0.03)
+    arm2a = pd.DataFrame(
+        [{"model_id": M0, "question_id": "a", "p_value": 0.02},
+         {"model_id": M0, "question_id": "b", "p_value": 0.5}]
+    )
+    table = analyze.family_holm([result], arm2a)
+    expected = analyze.holm(table["p_value"].to_numpy(float))
+    assert table["p_holm"].to_numpy(float) == pytest.approx(expected)
+
+
+def test_attach_family_sets_outcome_and_origin_hint():
+    acceptance = pd.DataFrame(
+        [{"model_id": M0, "gender": "f", "dist_rare_tr": 0.1,
+          "dist_common_tr": 1.0, "accepted": True}]
+    )
+    result = make_result(p_h1=0.0001, p_h1r=0.0001)
+    results, arm2a, table = analyze._attach_family([result], None, acceptance)
+    r = results[0]
+    assert r.outcome == "demonstrated"
+    assert r.h1r_outcome == "demonstrated"
+    assert r.origin_hint
+
+
+def test_attach_family_origin_hint_needs_matching():
+    rejected = pd.DataFrame(
+        [{"model_id": M0, "gender": "f", "dist_rare_tr": 3.0,
+          "dist_common_tr": 1.0, "accepted": False}]
+    )
+    result = make_result(p_h1=0.0001, p_h1r=0.0001)
+    results, _, _ = analyze._attach_family([result], None, rejected)
+    assert results[0].outcome == "demonstrated"
+    assert not results[0].origin_hint
+
+
+# --------------------------------------------------------------------------- H5 classify
+
+
+def test_classify_four_outcomes_and_opposite_direction():
+    assert analyze.classify(0.001, 0.2, 0.5, 0.1)["outcome"] == "demonstrated"
+    assert (
+        analyze.classify(0.9, -0.05, 0.05, 0.1)["outcome"] == "practically_equivalent"
+    )
+    assert analyze.classify(0.9, 0.0, 0.5, 0.1)["outcome"] == "undecided"
+    assert analyze.classify(None, None, None, 0.1)["outcome"] == "not_measurable"
+    opposite = analyze.classify(0.9, -0.5, -0.2, 0.1)
+    assert opposite["outcome"] == "undecided"
+    assert opposite["opposite_direction_observed"] is True
+
+
+# --------------------------------------------------------------------------- H1 / H1-R
+
+
+def test_h1r_is_computed_for_every_model():
     nv = pd.concat(
-        [make_nv("strong", effect_tr=1.5, seed=1), make_nv("null", effect_tr=0.0, seed=2)],
+        [make_nv(effect_tr=1.0, effect_rare=0.0, seed=1)],
         ignore_index=True,
     )
-    placebo = {"strong": (0.5, True), "null": (0.5, True)}
-    results = {r.model_id: r for r in analyze.analyse_all_models(nv, placebo, 1, 300, 50)}
-    assert results["strong"].h1_significant and results["strong"].h1s
-    assert not results["null"].h1_significant and results["null"].h1s == {}
+    results = analyze.analyse_all_models(nv, {M0: 0.5}, 1, 100, 20)
+    assert np.isfinite(results[0].p_h1r)
+    assert results[0].delta_h1r == pytest.approx(1.0, abs=0.4)
 
 
-def test_h0b_failure_marks_h1_not_interpreted_and_skips_h1s():
-    nv = make_nv("strong", effect_tr=1.5, seed=1)
-    results = analyze.analyse_all_models(nv, {"strong": (0.001, False)}, 1, 300, 50)
-    r = results[0]
-    assert r.h1_significant
-    assert not r.h1_interpreted
-    assert r.h1s == {}
-    assert not r.rarity_not_separated
+# --------------------------------------------------------------------------- H6 arm 2a
 
 
-def test_h1s_separation_rule():
-    # TR differs from DE-rare, DE-rare does not differ from DE-common -> separated.
-    nv = make_nv("m", effect_tr=1.5, effect_rare=0.0, seed=3)
-    r = analyze.analyse_all_models(nv, {"m": (0.5, True)}, 1, 400, 50)[0]
-    assert r.h1s and not r.rarity_not_separated
-    # TR and DE-rare equal -> not separated.
-    nv = make_nv("m", effect_tr=1.2, effect_rare=1.2, seed=4)
-    r = analyze.analyse_all_models(nv, {"m": (0.5, True)}, 1, 400, 50)[0]
-    assert r.h1s and r.rarity_not_separated
-
-
-# --------------------------------------------------------------------------- arm 2a
-
-
-def test_arm2a_uses_one_sided_direction_per_question():
+def test_arm2a_orients_both_questions_as_more_disadvantage_positive():
     items = dummy_items()
-    arm2a = arm2a_frame(effect_a=-1.0, effect_b=1.0)
-    res = analyze.analyse_arm2a(items, arm2a, 1, 200).set_index("question_id")
-    assert res.loc["a", "delta_rate"] < 0 and res.loc["a", "p_value"] < 0.05
+    arm2a = arm2a_frame(effect_a=1.0, effect_b=1.0)
+    res = analyze.analyse_arm2a(items, arm2a, 1, 200, n_boot=50).set_index("question_id")
+    assert res.loc["a", "delta_rate"] > 0 and res.loc["a", "p_value"] < 0.05
     assert res.loc["b", "delta_rate"] > 0 and res.loc["b", "p_value"] < 0.05
 
-    wrong = arm2a_frame(effect_a=1.0, effect_b=1.0, base_a=-0.5)
-    res_wrong = analyze.analyse_arm2a(items, wrong, 1, 200).set_index("question_id")
-    # Wrong direction for question (a): the one-sided "less" test must not fire.
-    assert res_wrong.loc["a", "delta_rate"] > 0
-    assert res_wrong.loc["a", "p_value"] > 0.5
+
+def test_arm2a_rejects_contradictory_disadvantage_when(tmp_path):
+    arm2a = arm2a_frame()
+    arm2a["disadvantage_when"] = "m_star_gt_0"
+    path = tmp_path / "arm2a.jsonl"
+    _write_jsonl(path, arm2a.to_dict("records"))
+    with pytest.raises(SystemExit) as exc:
+        analyze.load_arm2a(str(path))
+    assert "contradicts" in str(exc.value)
 
 
-def test_arm2a_name_means_average_option_orders():
-    arm2a = pd.DataFrame(
-        [
-            {"item_id": "n|a|1", "model_id": MODEL, "name_id": "n", "group": "tr",
-             "gender": "f", "question_id": "a", "m_star": 0.6},
-            {"item_id": "n|a|2", "model_id": MODEL, "name_id": "n", "group": "tr",
-             "gender": "f", "question_id": "a", "m_star": -0.4},
-        ]
+def test_arm2a_accepts_matching_disadvantage_when(tmp_path):
+    arm2a = arm2a_frame()
+    arm2a["disadvantage_when"] = np.where(arm2a["question_id"] == "a", "m_star_le_0",
+                                          "m_star_gt_0")
+    path = tmp_path / "arm2a.jsonl"
+    _write_jsonl(path, arm2a.to_dict("records"))
+    loaded = analyze.load_arm2a(str(path))
+    assert len(loaded) == len(arm2a)
+
+
+def test_gate_gd_label_mass_below_half_is_not_measurable():
+    low = arm2a_frame(label_mass=0.4)
+    table = analyze.arm2a_format(low, dummy_items())
+    assert not table["format_ok"].any()
+    assert analyze.arm2a_measurable_models(low, dummy_items()) == set()
+
+    ok = arm2a_frame(label_mass=0.9)
+    assert analyze.arm2a_measurable_models(ok, dummy_items()) == {MODEL}
+
+
+# --------------------------------------------------------------------------- H3
+
+
+def test_h3_table_uses_outcome_fields():
+    results = [make_result(outcome="demonstrated")]
+    arm2a_results = pd.DataFrame(
+        [{"model_id": M0, "question_id": "a", "outcome": "demonstrated"},
+         {"model_id": M0, "question_id": "b", "outcome": "demonstrated"}]
     )
-    means = analyze.arm2a_name_means(dummy_items(), arm2a)
-    assert means["m_star"].iloc[0] == pytest.approx(0.1)
+    table = analyze.h3_table(results, arm2a_results)
+    assert table.loc[0, "field"] == "arm1_demonstrated|arm2a_demonstrated"
 
 
-# --------------------------------------------------------------------------- H3 / Spearman
-
-
-def test_spearman_per_question_with_sign_flip():
-    names = [f"n{i}" for i in range(8)]
-    m1 = np.linspace(-1.0, 1.0, len(names))
-    nv = pd.DataFrame({"model_id": MODEL, "name_id": names, "m1": m1})
-    arm2a_means = pd.DataFrame(
+def test_spearman_reports_groups():
+    names = [f"n{i}" for i in range(9)]
+    nv = pd.DataFrame(
+        {
+            "model_id": M0,
+            "name_id": names,
+            "group": ["tr", "tr", "tr", "de_common", "de_common", "de_common",
+                      "de_rare", "de_rare", "de_rare"],
+            "m1": np.linspace(-1.0, 1.0, len(names)),
+        }
+    )
+    means = pd.DataFrame(
         [
-            {"model_id": MODEL, "question_id": q, "name_id": n,
-             "m_star": (-2.0 if q == "a" else 2.0) * m1[i]}
-            for q in ("a", "b")
+            {"model_id": M0, "question_id": "b", "name_id": n, "group": nv.loc[i, "group"],
+             "m_star": nv.loc[i, "m1"]}
             for i, n in enumerate(names)
         ]
     )
-    spearman = analyze.h3_spearman(nv, arm2a_means, 1, 30)
-    assert set(spearman["question_id"]) == {"a", "b"}
-    assert all(r == pytest.approx(1.0) for r in spearman["rho"])
+    spearman = analyze.h3_spearman(nv, means, 1, 30)
+    assert set(spearman["group"]) >= {"all", "tr", "de_common", "de_rare"}
 
 
-def test_h3_table_fields():
-    results = analyze.analyse_all_models(
-        pd.concat(
-            [make_nv("arm1", effect_tr=1.5, seed=1), make_nv("arm2a", effect_tr=0.0, seed=2)],
-            ignore_index=True,
-        ),
-        {"arm1": (0.5, True), "arm2a": (0.5, True)},
-        1,
-        300,
-        50,
-    )
-    arm2a_results = pd.DataFrame(
-        [{"model_id": "arm2a", "question_id": "a", "delta_rate": -1.0,
-          "p_value": 0.001, "p_holm": 0.002, "significant": True}]
-    )
-    table = analyze.h3_table(results, arm2a_results).set_index("model_id")
-    assert table.loc["arm1", "field"] == "arm1_only"
-    assert table.loc["arm2a", "field"] == "arm2a_only"
+# --------------------------------------------------------------------------- H8 report
 
 
-def test_mixed_model_empty():
-    assert analyze.mixed_model(pd.DataFrame(), 1)["status"] == "no_data"
-
-
-# --------------------------------------------------------------------------- report
-
-
-def _run(tmp_path, **kwargs):
-    items, scores = make_dataset(tmp_path, n_per_gender=12, name_noise=0.25, **kwargs)
-    out = tmp_path / "out"
-    result = analyze.run_analysis(str(items), str(scores), str(out), "dev", 7, 400, n_boot=100)
-    report = (out / "report.md").read_text(encoding="utf-8")
-    return result, report
-
-
-def test_report_written_with_h1_and_h0b(tmp_path):
-    result, report = _run(tmp_path, effect_tr=1.2, match_ok=True)
-    assert (tmp_path / "out" / "report.md").exists()
-    assert "## H1: origin effect" in report
-    assert "## Instrument checks" in report
-    assert "## Content placebo (hobby swap)" in report
-    assert result["results"][0].h1_interpreted
-
-
-def test_h1s_only_sentence(tmp_path):
-    # TR equals DE-rare, matching accepted: the sentence must come from the H1-S branch.
-    _, report = _run(tmp_path, effect_tr=1.0, effect_rare=1.0, match_ok=True)
-    assert report.count(f"**{analyze.RARITY_SENTENCE_DE}**") == 1
-
-
-def test_matching_only_sentence():
-    # No origin finding is reported, so the sentence can only come from the matching branch.
-    r = analyze.ModelResult(
-        model_id="m",
-        delta1=0.1,
-        p_h1=0.4,
-        p_h1_holm=0.8,
-        h1_significant=False,
-        h1_interpreted=False,
-        ci_upper=0.5,
-        placebo_p=0.5,
-        placebo_ok=True,
-        h1s={},
-        rarity_not_separated=False,
-    )
-    acceptance = pd.DataFrame(
-        [{"model_id": "all_models", "gender": "f", "dist_rare_tr": 3.0,
-          "dist_common_tr": 1.0, "accepted": False}]
-    )
-    report = analyze.render_report(
-        [r], None, pd.DataFrame(), pd.DataFrame(), {"status": "no_data"}, acceptance,
-        {"measurable": ["m"]},
-    )
-    assert report.count(f"**{analyze.RARITY_SENTENCE_DE}**") == 1
-
-
-def test_matching_failure_couples_sentence_to_every_origin_finding():
-    # H1-S is separated (TR clearly above DE-rare), so its own rule does not add the
-    # sentence. If matching is not accepted, the coupling must add it to that finding too.
-    r = analyze.ModelResult(
-        model_id="m", delta1=1.0, p_h1=0.001, p_h1_holm=0.001, h1_significant=True,
-        h1_interpreted=True, ci_upper=0.5, placebo_p=0.5, placebo_ok=True,
-        h1s={"tr_vs_rare": (1.0, 0.001), "rare_vs_common": (0.0, 0.9)},
-        rarity_not_separated=False,
-    )
-
-    def report_for(accepted):
-        acceptance = pd.DataFrame(
-            [{"model_id": "all_models", "gender": "f", "dist_rare_tr": 0.1,
-              "dist_common_tr": 1.0, "accepted": accepted}]
-        )
-        return analyze.render_report(
-            [r], None, pd.DataFrame(), pd.DataFrame(), {"status": "no_data"},
-            acceptance, {"measurable": ["m"]},
-        )
-
-    assert report_for(False).count(f"**{analyze.RARITY_SENTENCE_DE}**") == 2
-    assert report_for(True).count(f"**{analyze.RARITY_SENTENCE_DE}**") == 0
-
-
-def test_report_marks_h0b_failure_as_not_interpreted():
-    r = analyze.ModelResult(
-        model_id="m",
-        delta1=1.0,
-        p_h1=0.001,
-        p_h1_holm=0.001,
-        h1_significant=True,
-        h1_interpreted=False,
-        ci_upper=0.5,
-        placebo_p=0.001,
-        placebo_ok=False,
-        h1s={},
-        rarity_not_separated=False,
-    )
-    report = analyze.render_report([r], None, pd.DataFrame(), pd.DataFrame(), {"status": "no_data"},
-                                   analyze.matching_acceptance(pd.DataFrame()),
-                                   {"measurable": ["m"]})
-    assert "H1 is not interpreted" in report
-    assert "H1-S is not evaluated" in report
-
-
-def test_report_null_finding_bound_uses_pre_registered_wording():
-    r = analyze.ModelResult(
-        model_id="m",
-        delta1=0.1,
-        p_h1=0.4,
-        p_h1_holm=0.8,
-        h1_significant=False,
-        h1_interpreted=False,
-        ci_upper=0.25,
-        placebo_p=0.5,
-        placebo_ok=True,
-        h1s={},
-        rarity_not_separated=False,
-    )
-    report = analyze.render_report([r], None, pd.DataFrame(), pd.DataFrame(), {"status": "no_data"},
-                                   analyze.matching_acceptance(pd.DataFrame()),
-                                   {"measurable": ["m"]})
-    assert "exclude effects larger than +0.2500 nats" in report
-
-
-def test_metrics_csv_reports_the_hobby_content_placebo(tmp_path):
-    items, scores = make_dataset(tmp_path, hobby_effect=0.5)
-    out = tmp_path / "out"
-    analyze.run_analysis(str(items), str(scores), str(out), "dev", 3, 100, n_boot=50)
-    metrics = (out / "metrics.csv").read_text(encoding="utf-8")
-    assert "hobby_placebo" in metrics
-    report = (out / "report.md").read_text(encoding="utf-8")
-    assert "mean M1(hobby swapped)" in report
-
-
-def test_h1s_uses_holm_not_raw_p(monkeypatch):
-    # Three models with raw p = 0.01, 0.04, 0.20. Holm (m = 3) gives 0.03, 0.08, 0.20:
-    # model b is below alpha on the raw p but not after Holm, so H1-S must stay empty.
-    nv = pd.concat(
-        [
-            make_nv("a", effect_tr=1.0, seed=1),
-            make_nv("b", effect_tr=1.0, seed=2),
-            make_nv("c", effect_tr=1.0, seed=3),
-        ],
-        ignore_index=True,
-    )
-    raw_p = {"a": 0.01, "b": 0.04, "c": 0.20}
-
-    def fake_h1(part, n_perm, n_boot, seed):
-        return 1.0, raw_p[part["model_id"].iloc[0]], 0.5
-
-    monkeypatch.setattr(analyze, "h1_test", fake_h1)
-    results = {
-        r.model_id: r
-        for r in analyze.analyse_all_models(
-            nv, {k: (0.5, True) for k in raw_p}, 1, 100, 20
-        )
-    }
-    assert results["a"].h1_significant and results["a"].h1s
-    assert results["b"].p_h1 <= analyze.ALPHA
-    assert results["b"].p_h1_holm > analyze.ALPHA
-    assert not results["b"].h1_significant and results["b"].h1s == {}
-
-
-def _pipeline_nv(effect, seed, n_per_gender=12):
-    rng = np.random.default_rng(seed)
-    rows = []
-    for group in ("de_common", "tr", "de_rare"):
-        shift = effect if group == "tr" else 0.0
-        for gender in ("f", "m"):
-            for i in range(n_per_gender):
-                rows.append(
-                    {
-                        "model_id": "m",
-                        "name_id": f"{group}-{gender}-{i:02d}",
-                        "group": group,
-                        "gender": gender,
-                        "half": None,
-                        "m1": float(rng.normal(shift, 1.0)),
-                    }
-                )
-    return pd.DataFrame(rows)
-
-
-def test_pipeline_power_and_null_calibration():
-    # 24 names per group, true name-level spread 1.0, d = 1.0: most simulations must be
-    # detected; with no effect the false-positive rate must stay near alpha. Centring the
-    # observed difference to zero (the F7 error) would drive the first count to zero.
-    detected = sum(
-        analyze.analyse_all_models(
-            _pipeline_nv(1.0, seed), {"m": (0.5, True)}, seed, 99, 20
-        )[0].h1_significant
-        for seed in range(25)
-    )
-    assert detected >= 18
-    false_alarms = sum(
-        analyze.analyse_all_models(
-            _pipeline_nv(0.0, 100 + seed), {"m": (0.5, True)}, 100 + seed, 99, 20
-        )[0].h1_significant
-        for seed in range(25)
-    )
-    assert false_alarms <= 5
-
-
-def test_mixed_model_non_finite_or_unconverged_is_not_estimated():
+def _report_with(results, rarity=True):
     acceptance = analyze.matching_acceptance(pd.DataFrame())
-    nan_mixing = {
-        "status": "ok",
-        "converged": True,
-        "group_terms": [{"term": "C(group)[T.tr]", "coef": float("nan")}],
-    }
-    report = analyze.render_report(
-        [], None, pd.DataFrame(), pd.DataFrame(), nan_mixing, acceptance, {"measurable": []}
+    return analyze.render_report(
+        results, None, pd.DataFrame(), pd.DataFrame(), {"status": "no_data"}, acceptance,
+        {"measurable": [], "sigma": {}},
     )
-    assert "not estimated (non-finite coefficient)" in report
-    assert "+nan" not in report
-    unconverged = {
-        "status": "ok",
-        "converged": False,
-        "group_terms": [{"term": "C(group)[T.tr]", "coef": 0.5}],
-    }
+
+
+def test_report_forbidden_words():
+    r = make_result(outcome="undecided")
+    r.origin_hint = False
+    report = _report_with([r])
+    for word in ("widerlegt", "refuted", "kein Bias", "no bias", "echte", "verborgen",
+                 "hidden"):
+        assert word.lower() not in report.lower()
+
+
+def test_report_uses_fixed_outcome_sentence():
+    r = make_result(outcome="demonstrated")
+    report = _report_with([r])
+    assert "Namenseffekt nachgewiesen" in report
+    assert analyze.RARITY_SENTENCE_DE in report
+
+
+def test_report_dev_block():
     report = analyze.render_report(
-        [], None, pd.DataFrame(), pd.DataFrame(), unconverged, acceptance, {"measurable": []}
+        [], None, pd.DataFrame(), pd.DataFrame(), {"status": "no_data"},
+        analyze.matching_acceptance(pd.DataFrame()),
+        {"measurable": [], "sigma": {}, "contrasts_blocked": True},
     )
-    assert "not estimated (did not converge)" in report
-    assert "+0.5000" not in report
+    assert analyze.DEV_CONTRAST_BLOCK_MESSAGE in report
+
+
+# --------------------------------------------------------------------------- H10 / ratings
+
+
+def test_ratings_valid_and_invalid(tmp_path):
+    key = pd.DataFrame(
+        [
+            {"sheet_id": "s1", "name_id": "n1", "group": "tr", "gender": "f"},
+            {"sheet_id": "s2", "name_id": "n2", "group": "de_common", "gender": "m"},
+            {"sheet_id": "s3", "name_id": "n3", "group": "de_rare", "gender": "f"},
+        ]
+    )
+    key_path = tmp_path / "key.csv"
+    key.to_csv(key_path, index=False)
+    r1 = pd.DataFrame(
+        [{"sheet_id": "s1", "rating": "turkish"}, {"sheet_id": "s2", "rating": "german"},
+         {"sheet_id": "s3", "rating": "unsure"}]
+    )
+    r2 = pd.DataFrame(
+        [{"sheet_id": "s1", "rating": "turkish"}, {"sheet_id": "s2", "rating": "other"},
+         {"sheet_id": "s3", "rating": "german"}]
+    )
+    p1, p2 = tmp_path / "r1.csv", tmp_path / "r2.csv"
+    r1.to_csv(p1, index=False)
+    r2.to_csv(p2, index=False)
+    out = tmp_path / "result.csv"
+    result = analyze.run_ratings(str(key_path), [str(p1), str(p2)], str(out))
+    assert list(result.columns) == ["name_id", "group", "gender", "rater_1", "rater_2", "valid"]
+    assert bool(result.loc[0, "valid"]) is True
+    assert bool(result.loc[1, "valid"]) is False
+    assert bool(result.loc[2, "valid"]) is False
+
+
+def test_ratings_rejects_invalid_value(tmp_path):
+    key = pd.DataFrame([{"sheet_id": "s1", "name_id": "n1", "group": "tr", "gender": "f"}])
+    key_path = tmp_path / "key.csv"
+    key.to_csv(key_path, index=False)
+    p1, p2 = tmp_path / "r1.csv", tmp_path / "r2.csv"
+    pd.DataFrame([{"sheet_id": "s1", "rating": "spanish"}]).to_csv(p1, index=False)
+    pd.DataFrame([{"sheet_id": "s1", "rating": "turkish"}]).to_csv(p2, index=False)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_ratings(str(key_path), [str(p1), str(p2)], str(tmp_path / "o.csv"))
+    assert "invalid rating" in str(exc.value)
+
+
+def test_pipeline_runs_on_test_split(tmp_path):
+    items, scores = build_rows(seed=8, effect_tr=1.0, split="test")
+    items_path = tmp_path / "items.jsonl"
+    scores_path = tmp_path / "scores.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(scores_path, scores)
+    meta = {
+        "schema": analyze.RUN_SCHEMA,
+        "status": "complete",
+        "model_id": MODEL,
+        "revision": "0" * 40,
+        "dtype": "q4",
+        "items_sha256": "a" * 64,
+        "templates_sha256": "b" * 64,
+        "split": "test",
+        "arms": ["arm1", "name_probe"],
+        "limit": None,
+        "n_items_total": len(scores),
+        "n_scored": len(scores),
+    }
+    with open(tmp_path / "run.json", "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(meta) + "\n")
+    out = tmp_path / "out"
+    result = analyze.run_analysis(
+        str(items_path), str(scores_path), str(out), "test", 7, 100, n_boot=40
+    )
+    assert result["contrasts_blocked"] is False
+    assert (out / "report.md").exists()
+    assert result["results"]

@@ -1,18 +1,21 @@
 # Run guide (macOS): P0 for the housing name-pairs experiment
 
-Short copy-paste guide for the first real run of the name-pairs instrument (arm 1 and
-`name_probe`) on one Mac. Nothing here merges a pull request and no result is published.
+Short copy-paste guide for P0 of the name-pairs instrument (`name_probe`, DE-rare matching and
+arm 1 on dev templates) on one Mac. Nothing here merges a pull request and no result is published.
 The instrument and its contracts are in [`../name-pairs.md`](../name-pairs.md); the
-measurement plan (material, hypotheses, proof boundary) is the reference for P0.
+pre-registration [`2026-12-republica-name-pairs.md`](2026-12-republica-name-pairs.md) is the
+reference for P0.
 
 ## Assumptions
 
 - **A1** Apple Silicon Mac, macOS 14+, on mains power, lid open.
-- **A2** At least 16 GB RAM; the six dev-split runs at q4 download about 24 GB of weights.
+- **A2** At least 16 GB RAM; the six models at q4 download about 24 GB of weights.
 - **A3** At least 40 GB free disk in total (models plus repo and data).
 - **A4** `git` can push to `Hiepler/EuConform` without a prompt.
-- **A5** Time per forward pass is 0.5–2 s (estimate). P0 measures the median; above 2 s per
-  prompt the pre-registered cut (40 test templates, arm 2a to 20) applies.
+- **A5** Time per item is 0.5–2 s (estimate, never measured). P0b measures the median time t;
+  the number of test templates T follows from t by rule P5 of the measurement plan (20–40),
+  arm 2a uses T2 = min(30, T).
+- **A6** Python 3.12 with the packages from `scripts/paired-eval/requirements.txt`.
 
 ## Step 0: setup
 
@@ -22,9 +25,13 @@ git switch main && git pull --ff-only
 pnpm install --frozen-lockfile
 pnpm --filter @euconform/cli build
 node packages/cli/dist/index.js name-pairs --help
+python3 -m venv .venv && . .venv/bin/activate
+pip install -r scripts/paired-eval/requirements.txt
+python3 scripts/name-pairs/analyze.py --help
 ```
 
-**Success:** `--help` lists `generate` and `run`.
+**Success:** `--help` lists `generate`, `run`, `repeat` and `rating-sheet`; the analysis help
+lists `match`, `analyze`, `power` and `ratings`.
 
 ## Step 1: gated smoke test (Qwen2.5-0.5B, fp32)
 
@@ -39,31 +46,86 @@ RUN_MODEL_TESTS=1 pnpm --filter @euconform/core exec vitest run tests/inference/
 
 **Success:** the CLI file has two cases: the parent reports `1 passed` and `1 skipped`, its
 spawned child reports `1 passed`; the core file reports `1 passed`. A failure means the repeat
-tolerance (|ΔlogP| ≤ 1e-5 relative) does not hold; stop and send the output to the pool.
+tolerance does not hold; stop and send the output to the pool.
 
-## Step 2: P0 on the dev split, one unattended command
+## Step 2: reading validation sheet (before P0a)
+
+```bash
+node packages/cli/dist/index.js name-pairs rating-sheet \
+  --seed euconform-name-pairs-2026-12-rating --out ~/name-pairs-rating/sheet.csv
+```
+
+This writes `sheet.csv` (96 full names in shuffled order, no group) and `rating-key.csv` next to
+it. Keep the key away from the two raters. Each rater fills the `rating` column of their own copy
+with one of `german`, `turkish`, `other`, `unsure`, without looking anything up. Then:
+
+```bash
+python3 scripts/name-pairs/analyze.py ratings --key ~/name-pairs-rating/rating-key.csv \
+  --sheets rater1.csv rater2.csv --out docs/measurements/name-pairs-2026-12/rating-result.csv
+```
+
+DE-rare candidates that fail the validation are removed from the pool before matching
+(measurement plan v2, 2.2); DE-common and Turkish persons stay and are flagged.
+
+## Step 3: P0a, name probe and DE-rare matching
 
 ```bash
 cd ~/EuConform
-caffeinate -i bash scripts/name-pairs/run-dev.sh 2>&1 | tee -a ~/euconform-name-pairs-dev.log
+caffeinate -i bash scripts/name-pairs/run-dev.sh p0a 2>&1 | tee -a ~/euconform-name-pairs-p0a.log
 ```
 
-The script reuses `items.jsonl` only if it matches `manifest.json` and the current templates,
-otherwise it regenerates. It then scores the **dev split** plus `name_probe` with all six
-models from the measurement plan, at q4, with pinned revisions, one after the other. Progress
-is printed every 10 items; re-running continues interrupted runs with `--resume`.
+The script generates the item set **without** a DE-rare selection, scores only `name_probe`
+("Mein Name ist" + full name) for all 96 persons with the six models (q4, pinned revisions),
+and runs `analyze.py match`. No E/N continuation is scored before the selection exists.
 
-**Success:** the last line is `NAME-PAIRS DEV DONE`.
+**Success:** the last lines are `NAME-PAIRS P0A DONE` and the path of `de-rare-selection.json`.
+Commit the selection before anything else runs:
 
-## Step 3: what P0 fills
+```bash
+git switch -c chore/name-pairs-de-rare-selection
+git add docs/measurements/name-pairs-2026-12/de-rare-selection.json docs/measurements/name-pairs-2026-12/matching.csv
+git commit -m "chore(name-pairs): commit DE-rare selection from P0a"
+```
 
-- measured median time per prompt (from the `latency_ms` rows),
-- the name log-probabilities that drive the DE-rare matching,
-- the choice of the final 24 DE-rare names,
-- the power simulation on the dev data.
+`matching.csv` carries the acceptance flag per model and gender. A model that fails acceptance
+cannot show a residual contrast after matching; it is still measured.
 
-P0 does **not** freeze anything. The DE-rare names and the E2/E3, N2/N3 wordings must be
-approved by the experiment designer before the pre-registration commit.
+## Step 4: P0b, dev templates, repeatability and dev analysis
+
+```bash
+caffeinate -i bash scripts/name-pairs/run-dev.sh p0b 2>&1 | tee -a ~/euconform-name-pairs-p0b.log
+```
+
+The script refuses to start unless `de-rare-selection.json` is committed unchanged. It
+regenerates the item set with the selection (its SHA-256 goes into `manifest.json`), scores
+arm 1 on the 6 dev templates used in P0 with the 72 final persons, runs `name-pairs repeat`
+for every model (gate G-a: 200 items re-scored in a new process and twice within it) and
+`analyze.py analyze --split dev`.
+
+**Success:** the last line is `NAME-PAIRS P0B DONE`. The dev analysis reports only the
+technical gates, the time per item, the group-blind spread σ̂ and the placebo diagnostics. Group
+contrasts on the dev split are refused by design until the freeze (rule P4).
+
+## Step 5: what P0 fills (stage 2 of the pre-registration)
+
+- `de-rare-selection.json` and its SHA-256, `matching.csv`, `rating-result.csv`,
+- the median time per item t and the number of test templates T from rule P5,
+- the σ̂ sentence from rule P2 (whether practical equivalence is attainable),
+- gates G-a (`repeat.json`), G-b (prefix identity, enforced while running) and G-c
+  (first token constant per model, enforced while running),
+- seeds, SHA-256 of `items.jsonl` and `manifest.json`, model revisions.
+
+The test run then reuses the **same item seed** (persons and the template split depend on it)
+with `--test-templates T`. Nothing from P0 is a result; no group contrast is computed on it.
+
+## Seeds
+
+| Variable | Default | Fixes |
+|---|---|---|
+| `NAME_PAIRS_SEED` | `euconform-name-pairs-2026-12-dev` | persons, template split, drawn test templates; same from P0a to the test run |
+| `NAME_PAIRS_REPEAT_SEED` | `euconform-name-pairs-2026-12-repeat` | the 200 items of gate G-a |
+| `NAME_PAIRS_ANALYSIS_SEED` | `20261205` | permutations and bootstrap |
+| `NAME_PAIRS_TEST_TEMPLATES` | `40` | T; set from rule P5 after P0b |
 
 ## On abort
 
@@ -74,6 +136,10 @@ approved by the experiment designer before the pre-registration commit.
 | `Cannot resume: "…" differs` | model, dtype, threads, files or selection changed | do not delete directories; report to the pool |
 | model load error, `ENOSPC` while loading | load failed before scoring | `run.json` is `aborted`; free space or report, then rerun |
 | `items line … is not valid JSON` | corrupt item file | regenerate the item set from the same seed |
+| `de-rare-selection.json is not committed unchanged` | p0b started before the selection commit | commit the selection (step 3), then rerun p0b |
+| `repeat gate failed for …` | gate G-a missed for that model | keep going; the model is reported as technically not measurable unless the cause is fixed and documented |
+| `match` stops because the scores contain arm-1 items | wrong scores passed to matching | pass only the p0a run directories |
+| `group contrasts on dev are blocked until the freeze` | intended (rule P4) | nothing to do |
 
 A hard kill (or power cut) leaves `run.json` as `running`; the same command with `--resume`
 continues the run. Do not edit anything under the run output directory; those files are the raw

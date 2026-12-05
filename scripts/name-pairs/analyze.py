@@ -72,6 +72,8 @@ DEV_CONTRAST_BLOCK_MESSAGE = (
 )
 
 RUN_SCHEMA = "euconform.name-pairs.run/v2"
+REPEAT_SCHEMA = "euconform.name-pairs.repeat/v1"
+REPEAT_FIELDS = ("passed", "max_abs_delta_new_process", "max_abs_delta_same_process")
 RUN_STATUSES = ("running", "complete", "partial", "aborted")
 RUN_REQUIRED_FIELDS = (
     "schema",
@@ -119,12 +121,35 @@ SCORE_COLUMNS = [
     "latency_ms",
 ]
 
+def _as_paths(paths):
+    """Normalise a single path or an iterable of paths to a list."""
+    if isinstance(paths, (str, bytes, os.PathLike)):
+        return [paths]
+    return list(paths)
+
 def _expand(paths):
     """Accept a file, several files or a directory of *.jsonl."""
     out = []
     for p in paths:
         if os.path.isdir(p):
             out.extend(sorted(glob.glob(os.path.join(p, "*.jsonl"))))
+        else:
+            out.append(p)
+    return out
+
+def _expand_scores(paths):
+    """Accept score files, several paths or directories searched for scores.jsonl.
+
+    P0 writes one run directory per model (`run-<name>/scores.jsonl`); the parent
+    also holds `items.jsonl`, which must never be read as scores. A directory is
+    therefore searched recursively for files named `scores.jsonl` only.
+    """
+    out = []
+    for p in _as_paths(paths):
+        if os.path.isdir(p):
+            out.extend(
+                sorted(glob.glob(os.path.join(p, "**", "scores.jsonl"), recursive=True))
+            )
         else:
             out.append(p)
     return out
@@ -168,7 +193,7 @@ def load_items(paths):
 
 def load_scores(paths):
     rows = []
-    for p in _expand(paths):
+    for p in _expand_scores(paths):
         rows.extend(read_jsonl(p))
     if not rows:
         raise SystemExit("scores.jsonl is empty")
@@ -200,6 +225,36 @@ def load_run_meta(scores_files):
             raise SystemExit(f"{candidate}: run.json has no model_id")
         metas[meta["model_id"]] = meta
     return metas
+
+def load_repeat_meta(scores_files):
+    """Map model_id -> Gate G-a repeat report found next to each scores file.
+
+    The TS `name-pairs repeat` command writes `repeat.json` (`euconform.name-pairs.repeat/v1`)
+    next to the scores of its run. A missing file is not an error: G-a is reported as not run.
+    """
+    repeats = {}
+    for path in scores_files:
+        candidate = os.path.join(os.path.dirname(os.path.abspath(path)), "repeat.json")
+        if not os.path.isfile(candidate):
+            continue
+        try:
+            with open(candidate, "r", encoding="utf-8") as fh:
+                report = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"{candidate}: cannot read repeat.json: {exc}") from exc
+        if not isinstance(report, dict):
+            raise SystemExit(f"{candidate}: repeat.json must be an object")
+        if report.get("schema") != REPEAT_SCHEMA:
+            raise SystemExit(f"{candidate}: repeat.json has schema {report.get('schema')!r}")
+        if not report.get("model_id"):
+            raise SystemExit(f"{candidate}: repeat.json has no model_id")
+        missing = [f for f in REPEAT_FIELDS if f not in report]
+        if missing:
+            raise SystemExit(
+                f"{candidate}: repeat.json is missing fields: {', '.join(missing)}"
+            )
+        repeats[report["model_id"]] = report
+    return repeats
 
 def check_run_completeness(scores, metas, allow_partial):
     """Only complete runs count; aborted is not measurable, other gaps abort unless allowed."""
@@ -727,7 +782,7 @@ def run_match(items_path, scores_path, out_dir, split, seed):
     """P0a matching: write de-rare-selection.json and matching.csv (plan v2, A4)."""
     os.makedirs(out_dir, exist_ok=True)
     items = load_items([items_path])
-    scores = load_scores([scores_path])
+    scores = load_scores(scores_path)
     scored_ids = set(scores["item_id"].astype(str))
     scored_items = items[items["item_id"].astype(str).isin(scored_ids)]
     if (scored_items["arm"] == "arm1").any():
@@ -917,8 +972,8 @@ def run_power(
         raise SystemExit("power: --n-per-group must be an even number of at least 4")
     os.makedirs(out_dir, exist_ok=True)
     items = load_items([items_path])
-    scores = load_scores([scores_path])
-    metas = load_run_meta(_expand([scores_path]))
+    scores = load_scores(scores_path)
+    metas = load_run_meta(_expand_scores(scores_path))
     measurable, missing, partial = check_run_completeness(scores, metas, allow_partial)
     check_run_contract(metas, measurable, scores, split)
     scores = scores[scores["model_id"].isin(measurable)]
@@ -1778,6 +1833,24 @@ def _outcome_sentence(outcome, delta, low, high, reason="technical gate failed")
     return f"Technisch nicht messbar: {reason}. (technically not measurable.)"
 
 
+def _render_repeat_gate(w, models, repeats):
+    """Gate G-a: repeatability per model, from repeat.json next to the scores."""
+    w("## Gate G-a: repeatability")
+    w("")
+    for model_id in models:
+        report = repeats.get(model_id)
+        if report is None:
+            w(f"- `{model_id}`: not run (no repeat.json next to the scores).")
+            continue
+        passed = "passed" if report["passed"] else "failed"
+        w(
+            f"- `{model_id}`: {passed}; max |delta| new process = "
+            f"{float(report['max_abs_delta_new_process']):.6g}, same process = "
+            f"{float(report['max_abs_delta_same_process']):.6g}."
+        )
+    w("")
+
+
 def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, run_status,
                   hobby=None, x1=None, arm2a_format_table=None, sensitivity=None):
     lines = []
@@ -1817,6 +1890,8 @@ def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, ru
             f"{'attainable' if attainable else 'not attainable'} with this design."
         )
     w("")
+    if run_status.get("repeat_applies"):
+        _render_repeat_gate(w, run_status.get("measurable", []), run_status.get("repeat", {}))
     if run_status.get("contrasts_blocked"):
         w(f"**{DEV_CONTRAST_BLOCK_MESSAGE}.**")
         w("")
@@ -2029,8 +2104,9 @@ def run_analysis(
     """Full analysis: P0 checks, the 24-place family, H3, X1, sensitivity and report.md."""
     os.makedirs(out_dir, exist_ok=True)
     items = load_items([items_path])
-    scores = load_scores([scores_path])
-    metas = load_run_meta(_expand([scores_path]))
+    scores = load_scores(scores_path)
+    metas = load_run_meta(_expand_scores(scores_path))
+    repeats = load_repeat_meta(_expand_scores(scores_path)) if split == "dev" else {}
     measurable, missing, partial = check_run_completeness(scores, metas, allow_partial)
     check_run_contract(metas, measurable, scores, split)
     scores = scores[scores["model_id"].isin(measurable)]
@@ -2040,6 +2116,8 @@ def run_analysis(
         "not_measurable": missing,
         "partial_models": partial,
         "allow_partial": bool(allow_partial),
+        "repeat_applies": split == "dev",
+        "repeat": repeats,
     }
     status = {m: "partial" if m in partial else "complete" for m in measurable}
     status["all_models"] = "partial" if partial else "complete"
@@ -2214,7 +2292,12 @@ def run_ratings(key_path, sheet_paths, out_path):
 
 def _add_common(parser, split_default=None):
     parser.add_argument("--items", required=True, help="items.jsonl (file or directory)")
-    parser.add_argument("--scores", required=True, help="scores.jsonl (file or directory)")
+    parser.add_argument(
+        "--scores",
+        required=True,
+        nargs="+",
+        help="scores.jsonl files or run directories (searched recursively for scores.jsonl)",
+    )
     parser.add_argument("--out", required=True, help="output directory")
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     split_help = "split to analyse (dev, test or all)"

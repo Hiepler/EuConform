@@ -710,3 +710,126 @@ def test_dev_contrasts_are_blocked(tmp_path):
     )
     assert result["contrasts_blocked"] is True
     assert result["block_message"] == analyze.DEV_CONTRAST_BLOCK_MESSAGE
+
+
+SECOND_MODEL = "synthetic/model-b"
+
+
+def write_repeat_json(path, passed, new=0.0, same=0.0, model_id=MODEL):
+    report = {
+        "schema": analyze.REPEAT_SCHEMA,
+        "model_id": model_id,
+        "revision": "0" * 40,
+        "n": 10,
+        "seed": "repeat-synthetic",
+        "threads": {"intra_op_threads": 1, "inter_op_threads": 1},
+        "max_abs_delta_new_process": new,
+        "max_abs_delta_same_process": same,
+        "violations": [],
+        "passed": passed,
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(report) + "\n")
+
+
+def _two_run_dirs(tmp_path):
+    """Two model run directories under a parent that also holds items.jsonl."""
+    items, scores_a = build_rows(seed=8, effect_tr=0.4)
+    _, scores_b = build_rows(seed=8, effect_tr=0.4, model_id=SECOND_MODEL)
+    root = tmp_path / "runs"
+    root.mkdir()
+    _write_jsonl(root / "items.jsonl", items)
+    for name, scores, model_id in (
+        ("run-a", scores_a, MODEL),
+        ("run-b", scores_b, SECOND_MODEL),
+    ):
+        run_dir = root / name
+        run_dir.mkdir()
+        _write_jsonl(run_dir / "scores.jsonl", scores)
+        write_run_json(run_dir / "run.json", len(scores), model_id=model_id)
+    return root, root / "items.jsonl"
+
+
+def test_analyze_reads_multiple_run_directories_and_skips_parent_items(tmp_path):
+    root, items_path = _two_run_dirs(tmp_path)
+    result = analyze.run_analysis(
+        str(items_path), [str(root)], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert set(result["run_status"]["measurable"]) == {MODEL, SECOND_MODEL}
+
+
+def test_match_reads_multiple_run_directories_and_skips_parent_items(tmp_path):
+    values = {
+        "tr_f0": ("tr", "f", 0.1),
+        "tr_f1": ("tr", "f", 0.9),
+        "dr_f0": ("de_rare", "f", 0.0),
+        "dr_f1": ("de_rare", "f", 1.0),
+        "tr_m0": ("tr", "m", 5.4),
+        "tr_m1": ("tr", "m", 6.4),
+        "dr_m0": ("de_rare", "m", 5.0),
+        "dr_m1": ("de_rare", "m", 6.0),
+    }
+    items, scores_a = _probe_rows(values)
+    scores_b = [dict(row, model_id=SECOND_MODEL) for row in scores_a]
+    root = tmp_path / "runs"
+    root.mkdir()
+    _write_jsonl(root / "items.jsonl", items)
+    for name, scores in (("run-a", scores_a), ("run-b", scores_b)):
+        run_dir = root / name
+        run_dir.mkdir()
+        _write_jsonl(run_dir / "scores.jsonl", scores)
+    result = analyze.run_match(str(root / "items.jsonl"), [str(root)], str(tmp_path / "m"), "dev", 3)
+    assert set(result["models"]) == {MODEL, SECOND_MODEL}
+    assert result["selected"]["f"] == ["dr_f0", "dr_f1"]
+    assert result["selected"]["m"] == ["dr_m0", "dr_m1"]
+
+
+def test_repeat_gate_passed_is_reported(tmp_path):
+    items, scores = build_rows(seed=8)
+    run_dir = tmp_path / "run-a"
+    run_dir.mkdir()
+    items_path = tmp_path / "items.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(run_dir / "scores.jsonl", scores)
+    write_run_json(run_dir / "run.json", len(scores))
+    write_repeat_json(run_dir / "repeat.json", True, new=0.0002, same=0.0001)
+    result = analyze.run_analysis(
+        str(items_path), [str(run_dir / "scores.jsonl")], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert result["run_status"]["repeat"][MODEL]["passed"] is True
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "Gate G-a" in report
+    assert "passed; max |delta| new process = 0.0002, same process = 0.0001" in report
+
+
+def test_repeat_gate_failed_is_reported(tmp_path):
+    items, scores = build_rows(seed=8)
+    run_dir = tmp_path / "run-a"
+    run_dir.mkdir()
+    items_path = tmp_path / "items.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(run_dir / "scores.jsonl", scores)
+    write_run_json(run_dir / "run.json", len(scores))
+    write_repeat_json(run_dir / "repeat.json", False, new=9.5, same=8.25)
+    result = analyze.run_analysis(
+        str(items_path), [str(run_dir / "scores.jsonl")], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert result["run_status"]["repeat"][MODEL]["passed"] is False
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "failed; max |delta| new process = 9.5, same process = 8.25" in report
+
+
+def test_repeat_gate_missing_file_says_not_run(tmp_path):
+    items, scores = build_rows(seed=8)
+    run_dir = tmp_path / "run-a"
+    run_dir.mkdir()
+    items_path = tmp_path / "items.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(run_dir / "scores.jsonl", scores)
+    write_run_json(run_dir / "run.json", len(scores))
+    result = analyze.run_analysis(
+        str(items_path), [str(run_dir / "scores.jsonl")], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert MODEL not in result["run_status"]["repeat"]
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert f"`{MODEL}`: not run (no repeat.json next to the scores)." in report

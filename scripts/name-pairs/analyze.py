@@ -713,6 +713,9 @@ def _utc_now():
         .isoformat()
         .replace("+00:00", "Z")
     )
+
+
+def matching_accepted_for(acceptance, model_id):
     """True when every gender of this model passed the matching acceptance."""
     if acceptance is None or acceptance.empty:
         return False

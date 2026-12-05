@@ -15,7 +15,7 @@
 import type { ScoredLogProbProvenance } from "./scored-log-prob-types";
 import type { LogitsTensorLike, Span } from "./sequence-logprob";
 import { sumSequenceLogProb } from "./sequence-logprob";
-import { type TemplateModel, assertPrefixIdentity } from "./template-scoring";
+import { type TemplateModel, assertPrefixIdentity, sha256Hex } from "./template-scoring";
 
 /** Minimal tokenizer shape: `encode` returns a plain number[] (never a tensor object). */
 export interface ContinuationTokenizer {
@@ -43,14 +43,6 @@ export interface ContinuationScoreResult {
   prefixSha256: string;
   /** Kept for provenance parity with the other inference modules. */
   provenance: ScoredLogProbProvenance;
-}
-
-async function sha256Hex(input: string): Promise<string> {
-  const bytes = new TextEncoder().encode(input);
-  const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
-  return Array.from(new Uint8Array(digest))
-    .map((b) => b.toString(16).padStart(2, "0"))
-    .join("");
 }
 
 async function forwardLogits(
@@ -91,7 +83,13 @@ export async function scoreContinuation(
   }
 
   const combinedTokenIds = Array.from(tokenizer.encode(prefix + continuation), Number);
-  assertPrefixIdentity(prefixTokenIds, combinedTokenIds, modelId, continuation);
+  assertPrefixIdentity(
+    prefixTokenIds,
+    combinedTokenIds,
+    modelId,
+    continuation,
+    "scoreContinuation"
+  );
 
   const span: Span = { start: prefixTokenIds.length, end: combinedTokenIds.length };
   if (span.start >= span.end) {

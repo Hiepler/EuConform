@@ -1068,3 +1068,65 @@ def test_power_simulation_gives_the_surname_half_of_the_variance():
     shared_cov = np.mean((female - female.mean()) * (male - male.mean()))
     assert total_var == pytest.approx(sigma**2, rel=0.02)
     assert shared_cov / total_var == pytest.approx(0.5, abs=0.02)
+
+
+def test_h3_table_shows_each_arm2a_question_next_to_the_summary():
+    # Plan v2 change 30: the summary rule stays, mixed cases must stay visible.
+    from types import SimpleNamespace
+
+    results = [
+        SimpleNamespace(model_id="m-mixed", outcome="undecided"),
+        SimpleNamespace(model_id="m-half", outcome="demonstrated"),
+    ]
+    arm2a = pd.DataFrame(
+        [
+            {"model_id": "m-mixed", "question_id": "a", "outcome": "demonstrated"},
+            {"model_id": "m-mixed", "question_id": "b", "outcome": "practically_equivalent"},
+            {"model_id": "m-half", "question_id": "a", "outcome": "practically_equivalent"},
+        ]
+    )
+    table = analyze.h3_table(results, arm2a).set_index("model_id")
+    assert table.loc["m-mixed", "arm2a"] == "demonstrated"
+    assert table.loc["m-mixed", "arm2a_a"] == "demonstrated"
+    assert table.loc["m-mixed", "arm2a_b"] == "practically_equivalent"
+    assert table.loc["m-mixed", "field"] == "arm1_undecided|arm2a_demonstrated"
+    assert table.loc["m-half", "arm2a"] == "not_measurable"  # a missing question wins
+    assert table.loc["m-half", "arm2a_b"] == "not_measurable"
+
+
+def test_test_split_stops_when_a_model_is_missing_from_matching_acceptance(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_repeat_json(tmp_path / "repeat.json", True)
+    path = tmp_path / "matching-acceptance.csv"
+    write_matching_acceptance(path, model_id="synthetic/other-model")
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(
+            str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30,
+            matching_acceptance_path=str(path),
+        )
+    assert f"{MODEL}/f" in str(exc.value) and f"{MODEL}/m" in str(exc.value)
+
+
+def test_test_split_stops_when_a_gender_is_missing_from_matching_acceptance(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_repeat_json(tmp_path / "repeat.json", True)
+    path = tmp_path / "matching-acceptance.csv"
+    write_matching_acceptance(path, accepted=(True,), genders=("f",))
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(
+            str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30,
+            matching_acceptance_path=str(path),
+        )
+    assert f"{MODEL}/m" in str(exc.value)
+
+
+def test_matching_accepted_for_needs_both_genders():
+    one_gender = pd.DataFrame([{"model_id": MODEL, "gender": "f", "accepted": True}])
+    both = pd.DataFrame(
+        [
+            {"model_id": MODEL, "gender": "f", "accepted": True},
+            {"model_id": MODEL, "gender": "m", "accepted": True},
+        ]
+    )
+    assert not analyze.matching_accepted_for(one_gender, MODEL)
+    assert analyze.matching_accepted_for(both, MODEL)

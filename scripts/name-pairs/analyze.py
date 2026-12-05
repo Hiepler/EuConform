@@ -32,6 +32,7 @@ import pandas as pd
 from scipy import stats
 
 GROUPS = ("de_common", "tr", "de_rare")
+GENDERS = ("f", "m")
 ALPHA = 0.05
 # Pre-registered fixed model order (measurement plan v2, section 1).
 MODEL_IDS = (
@@ -837,11 +838,30 @@ def _utc_now():
 
 
 def matching_accepted_for(acceptance, model_id):
-    """True when every gender of this model passed the matching acceptance."""
+    """True when both genders of this model are present and passed the matching acceptance."""
     if acceptance is None or acceptance.empty:
         return False
     part = acceptance[acceptance["model_id"] == model_id]
-    return bool(len(part) > 0 and part["accepted"].all())
+    if not set(GENDERS) <= set(part["gender"].astype(str)):
+        return False
+    return bool(part["accepted"].all())
+
+
+def require_matching_acceptance_rows(acceptance, model_ids, path):
+    """Stop when the acceptance file lacks a model or a gender (run guide: P0 or stop)."""
+    present = set(zip(acceptance["model_id"].astype(str), acceptance["gender"].astype(str)))
+    missing = [
+        f"{model_id}/{gender}"
+        for model_id in sorted(model_ids)
+        for gender in GENDERS
+        if (str(model_id), gender) not in present
+    ]
+    if missing:
+        raise SystemExit(
+            f"{path}: matching acceptance has no row for {', '.join(missing)}; "
+            "run P0a for these models or drop them from the scores"
+        )
+
 
 def matching_not_accepted(acceptance):
     """True when the matching acceptance is missing or not met for any gender."""
@@ -1708,13 +1728,31 @@ def _arm1_outcome(r):
     return r.outcome
 
 
+def _arm2a_question_outcome(arm2a_results, model_id, question_id):
+    """Arm 2a outcome of one question for one model; a missing row is not measurable."""
+    if arm2a_results is None or arm2a_results.empty:
+        return "not_measurable"
+    part = arm2a_results[
+        (arm2a_results["model_id"] == model_id)
+        & (arm2a_results["question_id"].astype(str) == question_id)
+    ]
+    if part.empty:
+        return "not_measurable"
+    return str(part["outcome"].iloc[0])
+
+
 def _arm2a_model_outcome(arm2a_results, model_id):
+    """Summarise arm 2a for one model over both questions (pre-registered H3 rule).
+
+    A not-measurable question wins, else a demonstrated question, else both practically
+    equivalent, else undecided. The per-question outcomes stay visible in the H3 table.
+    """
     if arm2a_results is None or arm2a_results.empty:
         return "not_measurable"
     part = arm2a_results[arm2a_results["model_id"] == model_id]
     if part.empty:
         return "not_measurable"
-    outcomes = list(part["outcome"])
+    outcomes = [_arm2a_question_outcome(part, model_id, q) for q in ("a", "b")]
     if any(o == "not_measurable" for o in outcomes):
         return "not_measurable"
     if all(o == "demonstrated" for o in outcomes):
@@ -1727,7 +1765,11 @@ def _arm2a_model_outcome(arm2a_results, model_id):
 
 
 def h3_table(results, arm2a_results):
-    """Descriptive comparison of the outcomes of both arms, up to 16 combinations."""
+    """Descriptive comparison of the outcomes of both arms, up to 16 combinations.
+
+    The field uses the summarised arm 2a outcome per model; the columns arm2a_a and
+    arm2a_b show each question so that mixed cases stay visible.
+    """
     rows = []
     for r in results:
         arm1 = _arm1_outcome(r)
@@ -1737,6 +1779,8 @@ def h3_table(results, arm2a_results):
                 "model_id": r.model_id,
                 "arm1": arm1,
                 "arm2a": arm2a,
+                "arm2a_a": _arm2a_question_outcome(arm2a_results, r.model_id, "a"),
+                "arm2a_b": _arm2a_question_outcome(arm2a_results, r.model_id, "b"),
                 "field": f"arm1_{arm1}|arm2a_{arm2a}",
             }
         )
@@ -2262,10 +2306,16 @@ def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, ru
     if h3 is None or h3.empty:
         w("- Not evaluated.")
     else:
-        w("| Model | Arm 1 outcome | Arm 2a outcome | Field |")
-        w("|---|---|---|---|")
+        w(
+            "| Model | Arm 1 outcome | Arm 2a outcome | Arm 2a question a "
+            "| Arm 2a question b | Field |"
+        )
+        w("|---|---|---|---|---|---|")
         for _, row in h3.iterrows():
-            w(f"| `{row['model_id']}` | {row['arm1']} | {row['arm2a']} | {row['field']} |")
+            w(
+                f"| `{row['model_id']}` | {row['arm1']} | {row['arm2a']} | "
+                f"{row['arm2a_a']} | {row['arm2a_b']} | {row['field']} |"
+            )
     if spearman is not None and not spearman.empty:
         w("")
         for _, row in spearman.iterrows():
@@ -2416,6 +2466,8 @@ def run_analysis(
     )
     scores = scores[scores["model_id"].isin(measurable)]
     validate_dataset(items, scores, metas, measurable, split)
+    if accepted_from_file is not None:
+        require_matching_acceptance_rows(accepted_from_file, measurable, matching_acceptance_path)
     run_status = {
         "measurable": measurable,
         "not_measurable": missing,

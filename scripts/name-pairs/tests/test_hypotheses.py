@@ -151,6 +151,8 @@ def test_family_holm_matches_holm_on_the_24_vector():
 def test_attach_family_sets_outcome_and_origin_hint():
     acceptance = pd.DataFrame(
         [{"model_id": M0, "gender": "f", "dist_rare_tr": 0.1,
+          "dist_common_tr": 1.0, "accepted": True},
+         {"model_id": M0, "gender": "m", "dist_rare_tr": 0.1,
           "dist_common_tr": 1.0, "accepted": True}]
     )
     result = make_result(p_h1=0.0001, p_h1r=0.0001)

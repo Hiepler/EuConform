@@ -1,7 +1,7 @@
-import type { NamePairsItem } from "@euconform/core/name-pairs";
 import { mkdtemp, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { NamePairsItem } from "@euconform/core/name-pairs";
 import { describe, expect, it } from "vitest";
 import {
   REPEAT_ABS_TOL,

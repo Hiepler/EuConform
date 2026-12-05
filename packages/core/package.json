@@ -30,7 +30,8 @@
     "./datasets": "./src/datasets/crows-pairs.ts",
     "./validation": "./src/validation/index.ts",
     "./sbom": "./src/sbom/index.ts",
-    "./paired-eval": "./src/paired-eval/index.ts"
+    "./paired-eval": "./src/paired-eval/index.ts",
+    "./name-pairs": "./src/name-pairs/index.ts"
   },
   "scripts": {
     "build": "tsc",

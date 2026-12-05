@@ -208,3 +208,9 @@ export {
   type SessionThreadSettings,
   type ThinkingMode,
 } from "./label-scoring";
+export {
+  scoreContinuation,
+  type ContinuationScoreResult,
+  type ContinuationScoringDeps,
+  type ContinuationTokenizer,
+} from "./continuation-scoring";

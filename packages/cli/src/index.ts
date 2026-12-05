@@ -4,6 +4,7 @@ import { defineCommand, runMain } from "citty";
 import biasCommand from "./commands/bias";
 import compareCommand from "./commands/compare";
 import importCommand from "./commands/import";
+import namePairsCommand from "./commands/name-pairs";
 import pairedEvalCommand from "./commands/paired-eval";
 import scanCommand from "./commands/scan";
 import validateCommand from "./commands/validate";
@@ -22,6 +23,7 @@ const main = defineCommand({
     compare: compareCommand,
     import: importCommand,
     "paired-eval": pairedEvalCommand,
+    "name-pairs": namePairsCommand,
   },
 });
 

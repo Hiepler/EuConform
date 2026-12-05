@@ -227,6 +227,7 @@ async function runInto(
     selection?: NamePairsSelection;
     resume?: boolean;
     scorer?: NamePairsItemScorer;
+    identity?: NamePairsRunIdentity;
   } = {}
 ) {
   return runNamePairs({
@@ -235,7 +236,7 @@ async function runInto(
     outDir: dir,
     resume: opts.resume ?? false,
     scorer: opts.scorer ?? fakeScorer(),
-    identity,
+    identity: opts.identity ?? identity,
     clock,
   });
 }
@@ -361,6 +362,64 @@ describe("name-pairs run coverage and selection", () => {
     expect(JSON.parse(await readFile(join(dir, "run.json"), "utf-8"))).toMatchObject({
       status: "aborted",
       n_items_total: 5,
+    });
+  });
+
+  it("keeps the original identity when a resuming load fails", async () => {
+    const items = makeItems(4);
+    const dir = await tmp();
+    await expect(runInto(dir, { items, scorer: fakeScorer(items[1]?.item_id) })).rejects.toThrow(
+      "model exploded"
+    );
+    const changed = { ...identity, revision: "d".repeat(40) };
+    await expect(
+      writeAbortedRun({
+        outDir: dir,
+        identity: changed,
+        selection,
+        nItems: 4,
+        nItemsTotal: 4,
+        error: new Error("model failed to load"),
+      })
+    ).rejects.toThrow(/Cannot resume: "revision" differs/);
+    expect(JSON.parse(await readFile(join(dir, "run.json"), "utf-8"))).toMatchObject({
+      revision: identity.revision,
+      status: "aborted",
+    });
+    await expect(runInto(dir, { items, resume: true, identity: changed })).rejects.toThrow(
+      /Cannot resume: "revision" differs/
+    );
+  });
+
+  it("leaves scores.jsonl byte-identical when a resume is refused", async () => {
+    const items = makeItems(4);
+    const dir = await tmp();
+    await runInto(dir, { items });
+    const scoresPath = join(dir, "scores.jsonl");
+    const before = `${await readFile(scoresPath, "utf-8")}{"item_id":"torn`;
+    await writeFile(scoresPath, before);
+    await expect(
+      runInto(dir, { items, resume: true, identity: { ...identity, dtype: "q8" } })
+    ).rejects.toThrow(/Cannot resume: "dtype" differs/);
+    expect(await readFile(scoresPath, "utf-8")).toBe(before);
+  });
+
+  it("fills unknown versions after a successful resume", async () => {
+    const items = makeItems(3);
+    const dir = await tmp();
+    await writeAbortedRun({
+      outDir: dir,
+      identity: { ...identity, library_version: "unknown", onnxruntime_version: "unknown" },
+      selection,
+      nItems: 3,
+      nItemsTotal: 3,
+      error: new Error("model failed to load"),
+    });
+    await runInto(dir, { items, resume: true });
+    expect(JSON.parse(await readFile(join(dir, "run.json"), "utf-8"))).toMatchObject({
+      status: "complete",
+      library_version: identity.library_version,
+      onnxruntime_version: identity.onnxruntime_version,
     });
   });
 });

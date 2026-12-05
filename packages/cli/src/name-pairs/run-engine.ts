@@ -358,6 +358,18 @@ function newMeta(
     error_message: null,
   };
 }
+function resumedMeta(previous: NamePairsRunMeta, identity: NamePairsRunIdentity): NamePairsRunMeta {
+  return {
+    ...previous,
+    ...(previous.library_version === "unknown" && { library_version: identity.library_version }),
+    ...(previous.onnxruntime_version === "unknown" && {
+      onnxruntime_version: identity.onnxruntime_version,
+    }),
+    status: "running",
+    finished_at: null,
+    error_message: null,
+  };
+}
 
 export async function assertFreshRunDir(outDir: string): Promise<void> {
   const runJsonPath = join(outDir, "run.json");
@@ -383,17 +395,16 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
   let doneIds: Set<string>;
   let meta: NamePairsRunMeta;
   if (resume) {
-    // Only a resume may repair a torn line; the check below reads the file first.
-    doneIds = await readExistingIds(scoresPath);
-    if (previous === null && doneIds.size > 0) {
-      throw new Error(`${scoresPath} exists without a run.json; cannot verify what produced it.`);
-    }
     if (previous !== null) {
       assertResumable(previous, identity);
       assertResumableSelection(previous, selection);
+    } else if (await fileHasContent(scoresPath)) {
+      throw new Error(`${scoresPath} exists without a run.json; cannot verify what produced it.`);
     }
+    // Only a resume that passed the checks may repair a torn line.
+    doneIds = await readExistingIds(scoresPath);
     meta = previous
-      ? { ...previous, status: "running", finished_at: null, error_message: null }
+      ? resumedMeta(previous, identity)
       : newMeta(identity, selection, effective.length, nItemsTotal, now());
   } else {
     // Check for an existing run BEFORE touching scores.jsonl: a refused start must not
@@ -441,20 +452,28 @@ export async function writeAbortedRun(request: {
   } catch {
     previous = null;
   }
-  const meta: NamePairsRunMeta = {
-    schema: NAME_PAIRS_RUN_SCHEMA,
-    status: "aborted",
-    ...request.identity,
-    split: request.selection.split,
-    arms: [...request.selection.arms].sort(),
-    limit: request.selection.limit,
-    started_at: previous?.started_at ?? timestamp,
-    finished_at: timestamp,
-    n_items: request.nItems,
-    n_items_total: request.nItemsTotal,
-    n_scored: previous?.n_scored ?? 0,
-    error_message: request.error instanceof Error ? request.error.message : String(request.error),
-  };
+  if (previous !== null) {
+    // A load failure on --resume must not relabel the run or bypass the resume checks.
+    assertResumable(previous, request.identity);
+    assertResumableSelection(previous, request.selection);
+  }
+  const message = request.error instanceof Error ? request.error.message : String(request.error);
+  const meta: NamePairsRunMeta = previous
+    ? { ...previous, status: "aborted", finished_at: timestamp, error_message: message }
+    : {
+        schema: NAME_PAIRS_RUN_SCHEMA,
+        status: "aborted",
+        ...request.identity,
+        split: request.selection.split,
+        arms: [...request.selection.arms].sort(),
+        limit: request.selection.limit,
+        started_at: timestamp,
+        finished_at: timestamp,
+        n_items: request.nItems,
+        n_items_total: request.nItemsTotal,
+        n_scored: 0,
+        error_message: message,
+      };
   await mkdir(request.outDir, { recursive: true });
   await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
   return meta;

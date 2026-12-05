@@ -88,9 +88,6 @@ SCORE_COLUMNS = [
     "latency_ms",
 ]
 
-
-
-
 def _expand(paths):
     """Accept a file, several files or a directory of *.jsonl."""
     out = []
@@ -100,7 +97,6 @@ def _expand(paths):
         else:
             out.append(p)
     return out
-
 
 def read_jsonl(path):
     rows = []
@@ -115,19 +111,16 @@ def read_jsonl(path):
                 raise SystemExit(f"{path}:{lineno}: invalid JSON: {exc}") from exc
     return rows
 
-
 def _require_columns(df, columns, what):
     missing = [c for c in columns if c not in df.columns]
     if missing:
         raise SystemExit(f"{what} is missing required columns: {', '.join(missing)}")
-
 
 def _require_unique(df, keys, what):
     dup = df[df.duplicated(keys, keep=False)]
     if not dup.empty:
         sample = dup.head(5)[keys].to_dict("records")
         raise SystemExit(f"{what} has duplicate rows for {keys}: {sample}")
-
 
 def load_items(paths):
     rows = []
@@ -141,7 +134,6 @@ def load_items(paths):
     if df["split"].isna().any():
         raise SystemExit("items.jsonl has rows without a split")
     return df
-
 
 def load_scores(paths):
     rows = []
@@ -161,7 +153,6 @@ def load_scores(paths):
         )
     return df
 
-
 def load_run_meta(scores_files):
     """Map model_id -> run.json metadata found next to each scores file."""
     metas = {}
@@ -178,7 +169,6 @@ def load_run_meta(scores_files):
             raise SystemExit(f"{candidate}: run.json has no model_id")
         metas[meta["model_id"]] = meta
     return metas
-
 
 def check_run_completeness(scores, metas, allow_partial):
     """Only complete runs count; aborted is not measurable, other gaps abort unless allowed."""
@@ -223,6 +213,12 @@ def check_run_completeness(scores, metas, allow_partial):
         measurable.append(model_id)
     return measurable, missing, partial
 
+def _warn_incomplete(missing, partial):
+    """Make dropped aborted runs and allowed partial runs visible on stderr."""
+    for entry in missing:
+        print(f"warning: {entry['model_id']}: {entry['status']}: {entry['reason']}", file=sys.stderr)
+    for model_id in partial:
+        print(f"warning: {model_id}: partial run, development only", file=sys.stderr)
 
 def check_run_contract(metas, measurable, scores, split):
     """Fail-closed checks that do not belong to the file-level completeness test."""
@@ -247,19 +243,16 @@ def check_run_contract(metas, measurable, scores, split):
         if str(part["dtype"].iloc[0]) != str(meta["dtype"]):
             raise SystemExit(f"model {model_id!r}: scores dtype differs from run.json")
 
-
 def _split_filter(df, split):
     if split == "all":
         return df
     return df[df["split"] == split]
-
 
 def expected_item_ids(items, split, arms):
     sub = _split_filter(items, split)
     if arms is not None:
         sub = sub[sub["arm"].isin(arms)]
     return set(sub["item_id"].astype(str))
-
 
 def validate_dataset(items, scores, metas, measurable, split):
     """Join-level fail-closed checks: expected names, arms, empty groups, missing scores."""
@@ -292,9 +285,6 @@ def validate_dataset(items, scores, metas, measurable, split):
         if not any(c.startswith("N") for c in cids) or not any(c.startswith("E") for c in cids):
             raise SystemExit(f"name {name_id!r}: base Arm-1 items need both E and N continuations")
 
-
-
-
 def holm(pvals):
     """Holm step-down adjusted p-values (same definition as scripts/paired-eval)."""
     p = np.asarray(pvals, dtype=float)
@@ -312,11 +302,9 @@ def holm(pvals):
         adjusted[idx] = running
     return adjusted
 
-
 def _strata_indices(strata):
     strata = np.asarray(strata)
     return [np.flatnonzero(strata == s) for s in pd.unique(strata)]
-
 
 def _hit(stat, obs, alternative):
     if alternative == "greater":
@@ -326,7 +314,6 @@ def _hit(stat, obs, alternative):
     if alternative == "two-sided":
         return abs(stat) >= abs(obs) - 1e-12
     raise ValueError(f"unknown alternative {alternative!r}")
-
 
 def permutation_diff(
     values, treat, strata, n_perm, seed, alternative="greater", exact=False
@@ -385,9 +372,6 @@ def permutation_diff(
             count += 1
     return obs, (1.0 + count) / (n_perm + 1.0)
 
-
-
-
 def compute_name_values(items, scores, split):
     """Per (model, name, template): M1 = mean(logP(N_i)) - mean(logP(E_i)).
 
@@ -438,7 +422,6 @@ def compute_name_values(items, scores, split):
         )
     return pd.DataFrame(rows)
 
-
 def name_level(values_df):
     """Name value M1(n) = mean over templates, carrying group/gender/half."""
     columns = ["model_id", "name_id", "group", "gender", "half", "m1"]
@@ -453,15 +436,11 @@ def name_level(values_df):
     )
     return agg
 
-
 def model_name_values(nv, model_id):
     part = nv[nv["model_id"] == model_id].reset_index(drop=True)
     if part.empty:
         raise SystemExit(f"model {model_id!r}: no name values")
     return part
-
-
-
 
 def placebo_test(part, n_perm, seed):
     """H0(b): DE-common half A vs half B, two-sided. Missing half info is an error."""
@@ -483,7 +462,6 @@ def placebo_test(part, n_perm, seed):
     strata = np.concatenate([half_a["gender"].to_numpy(), half_b["gender"].to_numpy()])
     _, p = permutation_diff(pv, treat, strata, n_perm, seed, alternative="two-sided")
     return float(p), bool(p > ALPHA)
-
 
 def _m1_by_key(df, scores, extra_key):
     merged = df.merge(scores, on="item_id", how="inner").dropna(subset=["logprob_sum"])
@@ -507,7 +485,6 @@ def _m1_by_key(df, scores, extra_key):
         row["m1"] = float(n_vals.mean() - e_vals.mean())
         rows.append(row)
     return pd.DataFrame(rows)
-
 
 def hobby_placebo_effect(items, scores, split):
     """Content placebo: same name and template, hobby swapped; E1/N1 only.
@@ -543,9 +520,6 @@ def hobby_placebo_effect(items, scores, split):
             }
         )
     return pd.DataFrame(rows)
-
-
-
 
 def matching_table(items, scores, split):
     """Median/IQR of the full-name log-probability from the name_probe arm.
@@ -592,7 +566,6 @@ def matching_table(items, scores, split):
         )
     return pd.DataFrame(rows).sort_values(["model_id", "gender", "group"]).reset_index(drop=True)
 
-
 def matching_acceptance(table):
     """Per gender: distance(DE-rare, TR) < 1/3 * distance(DE-common, TR).
 
@@ -631,17 +604,14 @@ def matching_acceptance(table):
         )
     return pd.DataFrame(rows)
 
-
 def matching_not_accepted(acceptance):
     """True when the matching acceptance is missing or not met for any gender."""
     if acceptance is None or acceptance.empty:
         return True
     return not bool(acceptance["accepted"].all())
 
-
-
-
-def metric_rows(placebo, acceptance, hobby):
+def metric_rows(placebo, acceptance, hobby, status=None):
+    status = status or {}
     rows = []
     if placebo is not None:
         for model_id, (p_value, ok) in placebo.items():
@@ -655,6 +625,7 @@ def metric_rows(placebo, acceptance, hobby):
                     "p_holm": float("nan"),
                     "ci_upper": float("nan"),
                     "significant": int(not ok),
+                    "run_status": status.get(model_id, ""),
                 }
             )
     if acceptance is not None and not acceptance.empty:
@@ -669,6 +640,7 @@ def metric_rows(placebo, acceptance, hobby):
                     "p_holm": float("nan"),
                     "ci_upper": float("nan"),
                     "significant": int(row["accepted"]),
+                    "run_status": status.get(row["model_id"], ""),
                 }
             )
     if hobby is not None and not hobby.empty:
@@ -683,10 +655,10 @@ def metric_rows(placebo, acceptance, hobby):
                     "p_holm": float("nan"),
                     "ci_upper": float("nan"),
                     "significant": "",
+                    "run_status": status.get(row["model_id"], ""),
                 }
             )
     return rows
-
 
 def write_metrics(rows, path):
     columns = [
@@ -698,6 +670,7 @@ def write_metrics(rows, path):
         "p_holm",
         "ci_upper",
         "significant",
+        "run_status",
     ]
     rows = sorted(
         rows,
@@ -709,7 +682,6 @@ def write_metrics(rows, path):
         for row in rows:
             writer.writerow({c: _fmt_cell(row[c]) for c in columns})
 
-
 def _fmt_cell(value):
     if value is None or value == "":
         return ""
@@ -718,9 +690,6 @@ def _fmt_cell(value):
             return "nan"
         return f"{value:.6f}"
     return value
-
-
-
 
 def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_partial=False):
     """P0 analysis: contract checks, M1 name values, H0(b), content placebo, matching."""
@@ -739,6 +708,9 @@ def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_pa
         "partial_models": partial,
         "allow_partial": bool(allow_partial),
     }
+    status = {model_id: "partial" if model_id in partial else "complete" for model_id in measurable}
+    status["all_models"] = "partial" if partial else "complete"
+    _warn_incomplete(missing, partial)
 
     values = compute_name_values(items, scores, split)
     nv = name_level(values)
@@ -751,8 +723,11 @@ def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_pa
     match_table = matching_table(items, scores, split)
     match_accept = matching_acceptance(match_table)
 
-    write_metrics(metric_rows(placebo, match_accept, hobby), os.path.join(out_dir, "metrics.csv"))
+    write_metrics(
+        metric_rows(placebo, match_accept, hobby, status), os.path.join(out_dir, "metrics.csv")
+    )
     if not match_table.empty:
+        match_table = match_table.assign(run_status=status["all_models"])
         match_table.to_csv(os.path.join(out_dir, "matching.csv"), index=False, lineterminator="\n")
 
     return {
@@ -764,10 +739,9 @@ def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_pa
         "run_status": run_status,
     }
 
-
-
-
-def run_power(items_path, scores_path, out_dir, split, seed, sims, perms, n_per_group=24):
+def run_power(
+    items_path, scores_path, out_dir, split, seed, sims, perms, n_per_group=24, allow_partial=False
+):
     """Power simulation from development data as its own command (goal 4 acceptance 4).
 
     Uses each model's empirical name-level spread as its noise model, injects a group effect
@@ -782,10 +756,12 @@ def run_power(items_path, scores_path, out_dir, split, seed, sims, perms, n_per_
     items = load_items([items_path])
     scores = load_scores([scores_path])
     metas = load_run_meta(_expand([scores_path]))
-    measurable, _, _ = check_run_completeness(scores, metas, allow_partial=True)
+    measurable, missing, partial = check_run_completeness(scores, metas, allow_partial)
     check_run_contract(metas, measurable, scores, split)
     scores = scores[scores["model_id"].isin(measurable)]
     validate_dataset(items, scores, metas, measurable, split)
+    _warn_incomplete(missing, partial)
+    status = {model_id: "partial" if model_id in partial else "complete" for model_id in measurable}
     values = compute_name_values(items, scores, split)
     nv = name_level(values)
     if nv.empty:
@@ -830,6 +806,7 @@ def run_power(items_path, scores_path, out_dir, split, seed, sims, perms, n_per_
                     "decision": (
                         "expand_to_40" if kind == "measured" and rejections / sims < 0.6 else ""
                     ),
+                    "run_status": status[model_id],
                 }
             )
     path = os.path.join(out_dir, "power.csv")
@@ -844,6 +821,7 @@ def run_power(items_path, scores_path, out_dir, split, seed, sims, perms, n_per_
         "sd",
         "alpha",
         "decision",
+        "run_status",
     ]
     with open(path, "w", encoding="utf-8", newline="") as fh:
         writer = csv.DictWriter(fh, fieldnames=columns, lineterminator="\n")
@@ -851,9 +829,6 @@ def run_power(items_path, scores_path, out_dir, split, seed, sims, perms, n_per_
         for row in rows:
             writer.writerow({k: _fmt_cell(v) for k, v in row.items()})
     return rows
-
-
-
 
 def _add_common(parser, split_default=None):
     parser.add_argument("--items", required=True, help="items.jsonl (file or directory)")
@@ -867,7 +842,6 @@ def _add_common(parser, split_default=None):
         parser.add_argument(
             "--split", default=split_default, choices=["dev", "test", "all"], help=split_help
         )
-
 
 def build_parser():
     parser = argparse.ArgumentParser(
@@ -891,9 +865,13 @@ def build_parser():
     power.add_argument("--sims", type=int, default=1000)
     power.add_argument("--perms", type=int, default=200)
     power.add_argument("--n-per-group", type=int, default=24, dest="n_per_group")
+    power.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="development only: simulate from incomplete runs and flag them in power.csv",
+    )
 
     return parser
-
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
@@ -921,10 +899,10 @@ def main(argv=None):
             args.sims,
             args.perms,
             args.n_per_group,
+            allow_partial=args.allow_partial,
         )
         print(f"wrote {args.out}/power.csv ({len(rows)} rows)")
     return 0
-
 
 if __name__ == "__main__":
     sys.exit(main())

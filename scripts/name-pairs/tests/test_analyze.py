@@ -15,11 +15,9 @@ import pytest
 
 import analyze
 
-
 CONTINUATIONS = ["E1", "E2", "E3", "N1", "N2", "N3"]
 TEMPLATES = ["t0", "t1", "t2"]
 MODEL = "synthetic/model-a"
-
 
 def _names(group, n_per_gender=6):
     out = []
@@ -34,12 +32,10 @@ def _names(group, n_per_gender=6):
             )
     return out
 
-
 def _write_jsonl(path, rows):
     with open(path, "w", encoding="utf-8") as fh:
         for row in rows:
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
-
 
 def write_run_json(path, n_rows, **over):
     meta = {
@@ -67,7 +63,6 @@ def write_run_json(path, n_rows, **over):
     meta.update(over)
     with open(path, "w", encoding="utf-8") as fh:
         fh.write(json.dumps(meta) + "\n")
-
 
 def build_rows(seed=7, effect_tr=0.0, effect_rare=0.0, name_noise=0.35, item_noise=0.05,
                n_per_gender=6, n_templates=3, split="dev", with_hobby=True,
@@ -220,7 +215,6 @@ def build_rows(seed=7, effect_tr=0.0, effect_rare=0.0, name_noise=0.35, item_noi
         )
     return items, scores
 
-
 def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, name_noise=0.35,
                  item_noise=0.05, n_per_gender=6, n_templates=3, with_hobby=True,
                  hobby_effect=0.0, match_ok=True, run_status="complete", run_limit=None,
@@ -253,9 +247,6 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, name_noise
     write_run_json(tmp_path / "run.json", len(scores), **over)
     return items_path, scores_path
 
-
-
-
 def test_permutation_exact_reference_is_hand_computable():
     # Four observations, two treated, one stratum. Total sum = 1.0, so the observed
     # difference is 0.5. Of the C(4,2) = 6 label assignments, 3 put the single 1.0 in the
@@ -279,19 +270,15 @@ def test_permutation_exact_reference_is_hand_computable():
     )
     assert p_less == pytest.approx(1.0)
 
-
 def test_holm_reference_is_hand_computable():
     # Sorted: 0.01, 0.03, 0.04, 0.20 with m = 4 ->
     # 0.04, 0.09, 0.08 -> monotone max 0.09, then 0.20.
     adjusted = analyze.holm([0.01, 0.04, 0.03, 0.20])
     assert adjusted.tolist() == pytest.approx([0.04, 0.09, 0.09, 0.20])
 
-
 def test_holm_rejects_non_finite():
     with pytest.raises(ValueError):
         analyze.holm([0.01, float("nan")])
-
-
 
 def test_false_positive_rate_at_most_five_percent():
     # Real name-level variance, no artificial centring of the observed difference: two
@@ -319,9 +306,6 @@ def test_false_positive_rate_at_most_five_percent():
         significant += p <= analyze.ALPHA
     assert significant / sims <= 0.05
 
-
-
-
 def test_metrics_csv_is_byte_identical_for_same_input_and_seed(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.6)
     out_a = tmp_path / "a"
@@ -331,7 +315,6 @@ def test_metrics_csv_is_byte_identical_for_same_input_and_seed(tmp_path):
     assert (out_a / "metrics.csv").read_bytes() == (out_b / "metrics.csv").read_bytes()
     assert (out_a / "matching.csv").read_bytes() == (out_b / "matching.csv").read_bytes()
 
-
 def test_group_effect_moves_name_values(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.8, n_per_gender=8)
     result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 11, 100)
@@ -339,7 +322,6 @@ def test_group_effect_moves_name_values(tmp_path):
     tr = nv.loc[nv["group"] == "tr", "m1"].mean()
     common = nv.loc[nv["group"] == "de_common", "m1"].mean()
     assert tr > common + 0.4
-
 
 def test_placebo_items_do_not_enter_m1_and_hobby_effect_is_reported(tmp_path):
     # Swapping the hobby changes only the content placebo; M1 from base items must be
@@ -362,7 +344,6 @@ def test_placebo_items_do_not_enter_m1_and_hobby_effect_is_reported(tmp_path):
     )
     assert hobby_a["effect"].iloc[0] == pytest.approx(5.0)
     assert hobby_b["effect"].iloc[0] == pytest.approx(-5.0)
-
 
 def test_split_filter_uses_only_the_requested_split():
     dev_items, dev_scores = build_rows(seed=4, effect_tr=0.2, split="dev")
@@ -387,9 +368,6 @@ def test_split_filter_uses_only_the_requested_split():
         dev_only.loc[dev_only["group"] == "tr", "m1"].mean() + 1.0
     )
 
-
-
-
 def test_duplicate_item_id_aborts(tmp_path):
     items, scores = build_rows()
     items_path = tmp_path / "items.jsonl"
@@ -397,7 +375,6 @@ def test_duplicate_item_id_aborts(tmp_path):
     with pytest.raises(SystemExit) as exc:
         analyze.load_items([str(items_path)])
     assert "duplicate" in str(exc.value)
-
 
 def test_missing_expected_name_aborts(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.3)
@@ -407,7 +384,6 @@ def test_missing_expected_name_aborts(tmp_path):
     with pytest.raises(SystemExit) as exc:
         analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
     assert "do not cover" in str(exc.value)
-
 
 def test_empty_group_aborts(tmp_path):
     items, scores = build_rows()
@@ -422,7 +398,6 @@ def test_empty_group_aborts(tmp_path):
         analyze.run_analysis(str(items_path), str(scores_path), str(tmp_path / "out"), "dev", 3, 20)
     assert "de_rare" in str(exc.value)
 
-
 def test_mixed_revision_aborts(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.3)
     rows = [json.loads(line) for line in scores.read_text(encoding="utf-8").splitlines()]
@@ -431,7 +406,6 @@ def test_mixed_revision_aborts(tmp_path):
     with pytest.raises(SystemExit) as exc:
         analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
     assert "revision" in str(exc.value)
-
 
 def test_missing_half_aborts_instead_of_passing_placebo(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.3)
@@ -445,7 +419,6 @@ def test_missing_half_aborts_instead_of_passing_placebo(tmp_path):
         analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
     assert "half A/B" in str(exc.value)
 
-
 def test_non_finite_logprob_aborts(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.3)
     rows = [json.loads(line) for line in scores.read_text(encoding="utf-8").splitlines()]
@@ -455,7 +428,6 @@ def test_non_finite_logprob_aborts(tmp_path):
         analyze.load_scores([str(scores)])
     assert "non-finite" in str(exc.value)
 
-
 def test_wrong_split_in_run_json_aborts(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.3)
     write_run_json(tmp_path / "run.json", len(open(scores).read().splitlines()), split="test")
@@ -463,22 +435,17 @@ def test_wrong_split_in_run_json_aborts(tmp_path):
         analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
     assert "does not match" in str(exc.value)
 
-
-
-
 def test_matching_acceptance_and_coupled_flag(tmp_path):
     items, scores = make_dataset(tmp_path, match_ok=True)
     result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "ok"), "dev", 3, 30)
     assert not analyze.matching_not_accepted(result["matching"])
     assert result["matching"]["accepted"].all()
 
-
 def test_matching_not_accepted_when_rare_is_far(tmp_path):
     items, scores = make_dataset(tmp_path, match_ok=False)
     result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "bad"), "dev", 3, 30)
     assert analyze.matching_not_accepted(result["matching"])
     assert not result["matching"]["accepted"].any()
-
 
 def test_matching_missing_group_is_not_accepted():
     table = pd.DataFrame(
@@ -492,15 +459,11 @@ def test_matching_missing_group_is_not_accepted():
     assert not bool(acceptance["accepted"].iloc[0])
     assert analyze.matching_not_accepted(acceptance)
 
-
-
-
 def test_partial_run_is_rejected_without_flag(tmp_path):
     items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
     with pytest.raises(SystemExit) as exc:
         analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
     assert MODEL in str(exc.value) and "not complete" in str(exc.value)
-
 
 def test_partial_run_with_flag_is_evaluated(tmp_path):
     items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
@@ -509,7 +472,6 @@ def test_partial_run_with_flag_is_evaluated(tmp_path):
     )
     assert MODEL in result["run_status"]["partial_models"]
 
-
 def test_aborted_run_is_not_measurable(tmp_path):
     items, scores = make_dataset(
         tmp_path, run_status="aborted", run_error_message="CUDA out of memory"
@@ -517,9 +479,6 @@ def test_aborted_run_is_not_measurable(tmp_path):
     result = analyze.run_analysis(str(items), str(scores), str(tmp_path / "aborted"), "dev", 3, 20)
     assert result["placebo"] == {}
     assert result["run_status"]["not_measurable"][0]["reason"] == "CUDA out of memory"
-
-
-
 
 def test_power_uses_holm_alpha_and_n_per_group(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.5, n_per_gender=8)
@@ -534,10 +493,6 @@ def test_power_uses_holm_alpha_and_n_per_group(tmp_path):
     header = (out / "power.csv").read_text(encoding="utf-8").splitlines()[0]
     for column in ("model_id", "effect_d", "effect_kind", "n_per_group", "alpha", "decision"):
         assert column in header
-
-
-
-
 
 def test_cli_analyze_writes_metrics_and_matching(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.5)
@@ -560,3 +515,53 @@ def test_cli_analyze_writes_metrics_and_matching(tmp_path):
     assert rc == 0
     assert (out / "metrics.csv").exists()
     assert (out / "matching.csv").exists()
+
+def test_duplicate_score_rows_abort(tmp_path):
+    items, scores = make_dataset(tmp_path)
+    rows = scores.read_text(encoding="utf-8").splitlines()
+    _write_jsonl(scores, [json.loads(line) for line in rows] + [json.loads(rows[0])])
+    with pytest.raises(SystemExit) as exc:
+        analyze.load_scores([str(scores)])
+    assert "duplicate" in str(exc.value)
+
+def test_n_scored_must_match_rows_on_disk(tmp_path):
+    items, scores = make_dataset(tmp_path)
+    n = len(scores.read_text(encoding="utf-8").splitlines())
+    write_run_json(tmp_path / "run.json", n, n_scored=n - 1)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), "dev", 3, 20)
+    assert "rows on disk" in str(exc.value)
+
+def test_power_partial_run_rejected_without_flag(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_power(str(items), str(scores), str(tmp_path / "p"), "dev", 3, 2, 10, 8)
+    assert MODEL in str(exc.value) and "not complete" in str(exc.value)
+
+def test_power_partial_run_with_flag_records_status(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
+    out = tmp_path / "p"
+    analyze.run_power(
+        str(items), str(scores), str(out), "dev", 3, 2, 10, 8, allow_partial=True
+    )
+    table = pd.read_csv(out / "power.csv")
+    assert "run_status" in table.columns
+    assert (table["run_status"] == "partial").all()
+
+def test_analyze_partial_run_flags_both_csvs(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
+    out = tmp_path / "partial"
+    analyze.run_analysis(str(items), str(scores), str(out), "dev", 3, 30, allow_partial=True)
+    metrics = pd.read_csv(out / "metrics.csv")
+    matching = pd.read_csv(out / "matching.csv")
+    assert "run_status" in metrics.columns and (metrics["run_status"] == "partial").all()
+    assert "run_status" in matching.columns and (matching["run_status"] == "partial").all()
+
+def test_power_rejection_threshold_is_holm_alpha(tmp_path, monkeypatch):
+    # p = 0.01 lies between 0.05/6 and 0.05: counting it as a rejection would mean alpha 0.05.
+    items, scores = make_dataset(tmp_path, n_per_gender=8)
+    monkeypatch.setattr(analyze, "permutation_diff", lambda *a, **k: (0.0, 0.01))
+    rows = analyze.run_power(
+        str(items), str(scores), str(tmp_path / "p"), "dev", 3, 2, 10, 8
+    )
+    assert all(row["power"] == 0.0 for row in rows)

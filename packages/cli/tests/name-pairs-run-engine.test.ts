@@ -2,7 +2,11 @@ import { appendFile, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LabelTokenizer } from "@euconform/core";
-import type { NamePairsItem, NamePairsSelection } from "@euconform/core/name-pairs";
+import {
+  generateNamePairs,
+  type NamePairsItem,
+  type NamePairsSelection,
+} from "@euconform/core/name-pairs";
 import { describe, expect, it } from "vitest";
 import {
   type NamePairsItemScorer,
@@ -472,7 +476,7 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
     expect(row).not.toHaveProperty("first_token_id");
   });
 
-  it("rejects arm2a items in continuation mode", () => {
+  it("skips arm2a items in continuation mode", () => {
     const line = JSON.stringify({
       item_id: "x",
       template_id: "t001",
@@ -482,7 +486,43 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
       prefix: "p",
       continuation: " c",
     });
-    expect(() => parseNamePairsItemsJsonl(line)).toThrow(/not supported by --mode continuation/);
+    expect(() => parseNamePairsItemsJsonl(line)).toThrow(
+      /no prompts for --mode continuation \(arms: name_probe, arm1\)/
+    );
+  });
+
+  it("reads the mixed items.jsonl from generate in both modes", () => {
+    const generated = generateNamePairs({ seed: "euconform-name-pairs-mixed-items" });
+    const counts = generated.manifest.item_counts;
+    expect(counts.arm1).toBeGreaterThan(0);
+    expect(counts.arm2a).toBeGreaterThan(0);
+
+    const continuation = parseNamePairsItemsJsonl(generated.jsonl, "continuation");
+    expect(continuation).toHaveLength(counts.name_probe + counts.arm1);
+    expect(continuation.every((item) => item.arm !== "arm2a")).toBe(true);
+
+    const label = parseNamePairsItemsJsonl(generated.jsonl, "label");
+    expect(label).toHaveLength(counts.arm2a);
+    expect(label.every((item) => item.arm === "arm2a")).toBe(true);
+  });
+
+  it("still rejects an unknown arm and a malformed line of the other mode's arm", () => {
+    const unknown = JSON.stringify({
+      item_id: "z",
+      template_id: "t001",
+      name_id: "n",
+      arm: "arm9",
+      split: "test",
+    });
+    expect(() => parseNamePairsItemsJsonl(unknown, "label")).toThrow(/unknown arm "arm9"/);
+    expect(() => parseNamePairsItemsJsonl(unknown, "continuation")).toThrow(/unknown arm "arm9"/);
+    const noSplit = JSON.stringify({
+      item_id: "y",
+      template_id: "t001",
+      name_id: "n",
+      arm: "arm1",
+    });
+    expect(() => parseNamePairsItemsJsonl(noSplit, "label")).toThrow(/split must be/);
   });
 });
 async function runInto(
@@ -926,7 +966,7 @@ describe("name-pairs label mode (arm 2a)", () => {
     await expect(readFile(join(dir, "labels.jsonl"), "utf-8")).rejects.toThrow(/ENOENT/);
   });
 
-  it("rejects the wrong arm in each mode", () => {
+  it("keeps only the arms of each mode", () => {
     const arm1 = JSON.stringify({
       item_id: "x",
       template_id: "t001",
@@ -948,11 +988,12 @@ describe("name-pairs label mode (arm 2a)", () => {
       option_order: "AB",
       prompt: "Frage? A: Ja. B: Nein.",
     });
-    expect(() => parseNamePairsItemsJsonl(arm1, "label")).toThrow(/only arm2a/);
+    expect(() => parseNamePairsItemsJsonl(arm1, "label")).toThrow(/no prompts for --mode label/);
     expect(() => parseNamePairsItemsJsonl(arm2a, "continuation")).toThrow(
-      /only name_probe and arm1/
+      /no prompts for --mode continuation/
     );
-    expect(parseNamePairsItemsJsonl(arm2a, "label")).toHaveLength(1);
+    expect(parseNamePairsItemsJsonl(`${arm1}\n${arm2a}`, "label")).toHaveLength(1);
+    expect(parseNamePairsItemsJsonl(`${arm1}\n${arm2a}`, "continuation")).toHaveLength(1);
   });
 
   it("resumes an aborted label run and completes it", async () => {

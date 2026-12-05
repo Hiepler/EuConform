@@ -108,6 +108,8 @@ of its own prefix text (encoded without special tokens).
   prompt`). For arm 1 and `name_probe`, `continuation` starts with one space and `prefix`
   never ends with one. Arm 2a carries its full chat-template user text in `prompt` and leaves
   `prefix`, `continuation` and `continuation_id` empty.
+  Both modes read the same file: continuation mode keeps `name_probe` and `arm1` lines, label
+  mode keeps `arm2a` lines, and each skips the other's lines (an unknown arm still fails).
 - `scores.jsonl` (continuation): `item_id, model_id, revision, dtype, first_token_id, logprob_sum,
   n_prefix_tokens, n_continuation_tokens, continuation_token_ids_sha256, prefix_sha256,
   latency_ms`.

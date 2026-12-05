@@ -319,7 +319,17 @@ export async function assertChatTemplateForLabel(request: {
 }
 
 /** Parse one line and check the fields the runner reads; returns the typed item. */
-function parseItemLine(line: string, index: number, mode: NamePairsRunMode): NamePairsItem {
+const MODE_ARMS: Record<NamePairsRunMode, readonly string[]> = {
+  continuation: ["name_probe", "arm1"],
+  label: ["arm2a"],
+};
+const KNOWN_ARMS: readonly string[] = ["name_probe", "arm1", "arm2a"];
+
+/**
+ * Parse one items line. `generate` writes every arm into one items.jsonl, so a line of a known
+ * arm that the other mode handles is skipped (null); an unknown arm is still an error.
+ */
+function parseItemLine(line: string, index: number, mode: NamePairsRunMode): NamePairsItem | null {
   let value: Partial<NamePairsItem>;
   try {
     value = JSON.parse(line);
@@ -334,12 +344,11 @@ function parseItemLine(line: string, index: number, mode: NamePairsRunMode): Nam
   if (typeof value.split !== "string" || !["dev", "test"].includes(value.split)) {
     throw new Error(`items line ${index + 1}: split must be "dev" or "test".`);
   }
+  if (!KNOWN_ARMS.includes(String(value.arm))) {
+    throw new Error(`items line ${index + 1}: unknown arm "${String(value.arm)}".`);
+  }
+  if (!MODE_ARMS[mode].includes(String(value.arm))) return null;
   if (mode === "label") {
-    if (value.arm !== "arm2a") {
-      throw new Error(
-        `items line ${index + 1}: arm "${String(value.arm)}" is not supported by --mode label (only arm2a).`
-      );
-    }
     if (typeof value.prompt !== "string" || value.prompt === "") {
       throw new Error(`items line ${index + 1}: arm2a needs a non-empty prompt.`);
     }
@@ -351,11 +360,6 @@ function parseItemLine(line: string, index: number, mode: NamePairsRunMode): Nam
     }
     return value as NamePairsItem;
   }
-  if (value.arm !== "name_probe" && value.arm !== "arm1") {
-    throw new Error(
-      `items line ${index + 1}: arm "${String(value.arm)}" is not supported by --mode continuation (only name_probe and arm1).`
-    );
-  }
   for (const key of ["prefix", "continuation"] as const) {
     if (typeof value[key] !== "string" || value[key] === "") {
       throw new Error(`items line ${index + 1}: field "${key}" is missing or not a string.`);
@@ -364,16 +368,22 @@ function parseItemLine(line: string, index: number, mode: NamePairsRunMode): Nam
   return value as NamePairsItem;
 }
 
-/** Parse `items.jsonl`; the mode decides which arms and fields are allowed. */
+/** Parse `items.jsonl`; the mode decides which arms are kept and which fields are required. */
 export function parseNamePairsItemsJsonl(
   text: string,
   mode: NamePairsRunMode = "continuation"
 ): NamePairsItem[] {
   const items: NamePairsItem[] = [];
   text.split("\n").forEach((line, index) => {
-    if (line.trim() !== "") items.push(parseItemLine(line, index, mode));
+    if (line.trim() === "") return;
+    const item = parseItemLine(line, index, mode);
+    if (item) items.push(item);
   });
-  if (items.length === 0) throw new Error("items file contains no prompts.");
+  if (items.length === 0) {
+    throw new Error(
+      `items file contains no prompts for --mode ${mode} (arms: ${MODE_ARMS[mode].join(", ")}).`
+    );
+  }
   return items;
 }
 

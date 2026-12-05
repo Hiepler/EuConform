@@ -1,4 +1,5 @@
 import { readFile, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { defineCommand } from "citty";
 import consola from "consola";
 import { SESSION_THREADS, loadModel } from "../paired-eval/load-model";
@@ -52,6 +53,29 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], flag: str
   return value as T;
 }
 
+async function readRecordedThreads(
+  runJsonPath: string
+): Promise<{ intra_op_threads: number; inter_op_threads: number } | null> {
+  let text: string;
+  try {
+    text = await readFile(runJsonPath, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+  const meta = JSON.parse(text) as Partial<{
+    intra_op_threads: number;
+    inter_op_threads: number;
+  }>;
+  if (typeof meta.intra_op_threads !== "number" || typeof meta.inter_op_threads !== "number") {
+    return null;
+  }
+  return {
+    intra_op_threads: meta.intra_op_threads,
+    inter_op_threads: meta.inter_op_threads,
+  };
+}
+
 async function execute(args: Record<string, unknown>): Promise<void> {
   const modelId = String(args.model);
   const revision = assertPinnedRevision(args.revision);
@@ -66,6 +90,7 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     .filter((line) => line.trim() !== "")
     .map((line) => JSON.parse(line) as RepeatScoredRow);
   const samples = selectRepeatSample({ rows, items, n, seed, modelId, revision });
+  const recordedThreads = await readRecordedThreads(join(dirname(String(args.scores)), "run.json"));
 
   const loaded = await loadModel({ modelId, revision, dtype });
   const scorer = createContinuationScorer({
@@ -84,15 +109,34 @@ async function execute(args: Record<string, unknown>): Promise<void> {
       intra_op_threads: SESSION_THREADS.intraOpNumThreads,
       inter_op_threads: SESSION_THREADS.interOpNumThreads,
     },
-    score: async (item) => (await scorer.score(item)).logprob_sum,
+    recordedThreads,
+    score: async (item) => {
+      const fields = await scorer.score(item);
+      return { logprob_sum: fields.logprob_sum, prefix_sha256: fields.prefix_sha256 };
+    },
   });
 
   await writeFile(outPath, `${JSON.stringify(report, null, 2)}\n`, "utf-8");
   if (!report.passed) {
+    const reasons: string[] = [];
     const first = report.violations[0];
-    throw new Error(
-      `repeat failed: ${report.violations.length} of ${report.n} items exceed ${repeatTolerance(first?.original_logprob ?? 0)} (first: ${first?.item_id}). Wrote ${outPath}.`
-    );
+    if (first !== undefined) {
+      reasons.push(
+        `${report.violations.length} of ${report.n} items exceed ${repeatTolerance(first.original_logprob)} (first: ${first.item_id})`
+      );
+    }
+    const firstPrefix = report.prefix_violations[0];
+    if (firstPrefix !== undefined) {
+      reasons.push(
+        `${report.prefix_violations.length} prefix hash mismatches (first: ${firstPrefix.item_id})`
+      );
+    }
+    if (report.thread_mismatch !== null) {
+      reasons.push(
+        `thread count differs from run.json (${report.thread_mismatch.recorded.intra_op_threads}/${report.thread_mismatch.recorded.inter_op_threads} vs ${report.thread_mismatch.current.intra_op_threads}/${report.thread_mismatch.current.inter_op_threads})`
+      );
+    }
+    throw new Error(`repeat failed: ${reasons.join("; ")}. Wrote ${outPath}.`);
   }
   consola.success(
     `repeat passed for ${report.n} items (max |delta| new ${report.max_abs_delta_new_process}, same ${report.max_abs_delta_same_process}) -> ${outPath}`

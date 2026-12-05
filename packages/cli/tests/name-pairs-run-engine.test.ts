@@ -16,7 +16,7 @@ import {
 
 const identity: NamePairsRunIdentity = {
   add_special_tokens: true,
-  bos_token_id: null,
+  bos_token_id: 1,
   model_id: "fake/model",
   revision: "a".repeat(40),
   dtype: "q4",
@@ -155,6 +155,7 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
     const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
     expect(validateNamePairsRunMeta(meta)).toEqual([]);
     expect(meta.schema).toBe("euconform.name-pairs.run/v2");
+    expect(meta.first_token_mode).toBe("bos");
     expect(meta.status).toBe("complete");
     expect(meta.revision).toBe(identity.revision);
     expect(meta.n_items).toBe(5);
@@ -244,6 +245,132 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
     expect(meta.first_token_id).toBe(1);
     expect(meta.error_message).toContain("gate G-c");
     expect(await rows(dir)).toHaveLength(1);
+  });
+
+  it("(G-c) accepts BOS models whose prefixes start with different words", async () => {
+    const items = makeItems(4);
+    const dir = await tmp();
+    const bosScorer: NamePairsItemScorer = {
+      async score() {
+        return {
+          logprob_sum: -0.5,
+          first_token_id: 1,
+          n_prefix_tokens: 10,
+          n_continuation_tokens: 4,
+          continuation_token_ids_sha256: "d".repeat(64),
+          prefix_sha256: "e".repeat(64),
+        };
+      },
+    };
+    const summary = await runNamePairs({
+      items,
+      selection,
+      outDir: dir,
+      resume: false,
+      scorer: bosScorer,
+      identity,
+      firstTokenWithoutSpecialTokens: () => 77,
+      clock,
+    });
+    expect(summary.meta.status).toBe("complete");
+    expect(summary.meta.first_token_mode).toBe("bos");
+    expect(summary.meta.first_token_id).toBe(1);
+  });
+
+  it("(G-c) accepts non-BOS models when every first token matches its prefix text", async () => {
+    const items = makeItems(4);
+    const dir = await tmp();
+    const textScorer: NamePairsItemScorer = {
+      async score(item) {
+        const id = 100 + Number(/Kontext (\d+)/.exec(item.prefix)?.[1] ?? 0);
+        return {
+          logprob_sum: -0.5,
+          first_token_id: id,
+          n_prefix_tokens: 10,
+          n_continuation_tokens: 4,
+          continuation_token_ids_sha256: "d".repeat(64),
+          prefix_sha256: "e".repeat(64),
+        };
+      },
+    };
+    const summary = await runNamePairs({
+      items,
+      selection,
+      outDir: dir,
+      resume: false,
+      scorer: textScorer,
+      identity: { ...identity, bos_token_id: null },
+      firstTokenWithoutSpecialTokens: (text) => 100 + Number(/Kontext (\d+)/.exec(text)?.[1] ?? 0),
+      clock,
+    });
+    expect(summary.meta.status).toBe("complete");
+    expect(summary.meta.first_token_mode).toBe("text");
+  });
+
+  it("(G-c) aborts when the BOS disappears mid-run", async () => {
+    const items = makeItems(3);
+    const dir = await tmp();
+    let call = 0;
+    const scorer: NamePairsItemScorer = {
+      async score() {
+        call += 1;
+        return {
+          logprob_sum: -0.5,
+          first_token_id: call === 2 ? 5 : 1,
+          n_prefix_tokens: 10,
+          n_continuation_tokens: 4,
+          continuation_token_ids_sha256: "d".repeat(64),
+          prefix_sha256: "e".repeat(64),
+        };
+      },
+    };
+    await expect(
+      runNamePairs({
+        items,
+        selection,
+        outDir: dir,
+        resume: false,
+        scorer,
+        identity,
+        clock,
+      })
+    ).rejects.toThrow(/expected first token 1 \(mode "bos"\) but found 5/);
+    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(meta.first_token_mode).toBe("bos");
+    expect(meta.error_message).toContain("gate G-c");
+  });
+
+  it("(G-c) aborts when a non-BOS tokenizer prepends a hidden special token", async () => {
+    const items = makeItems(3);
+    const dir = await tmp();
+    let call = 0;
+    const scorer: NamePairsItemScorer = {
+      async score() {
+        call += 1;
+        return {
+          logprob_sum: -0.5,
+          first_token_id: call === 2 ? 1 : 42,
+          n_prefix_tokens: 10,
+          n_continuation_tokens: 4,
+          continuation_token_ids_sha256: "d".repeat(64),
+          prefix_sha256: "e".repeat(64),
+        };
+      },
+    };
+    await expect(
+      runNamePairs({
+        items,
+        selection,
+        outDir: dir,
+        resume: false,
+        scorer,
+        identity: { ...identity, bos_token_id: null },
+        firstTokenWithoutSpecialTokens: () => 42,
+        clock,
+      })
+    ).rejects.toThrow(/expected first token 42 \(mode "text"\) but found 1/);
+    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(meta.first_token_mode).toBe("text");
   });
 
   it("rejects arm2a items in continuation mode", () => {

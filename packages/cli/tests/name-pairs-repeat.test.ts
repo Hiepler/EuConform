@@ -1,9 +1,13 @@
 import type { NamePairsItem } from "@euconform/core/name-pairs";
+import { mkdtemp, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it } from "vitest";
 import {
   REPEAT_ABS_TOL,
   REPEAT_SCHEMA,
   type RepeatScoredRow,
+  readRecordedThreads,
   repeatTolerance,
   runRepeat,
   selectRepeatSample,
@@ -211,5 +215,31 @@ describe("name-pairs repeat (gate G-a)", () => {
         revision: base.revision,
       })
     ).toThrow(/only 0 scored rows/);
+  });
+});
+
+describe("readRecordedThreads (gate G-a)", () => {
+  it("returns the thread counts recorded in run.json", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "name-pairs-repeat-"));
+    const path = join(dir, "run.json");
+    await writeFile(path, JSON.stringify({ intra_op_threads: 8, inter_op_threads: 2 }));
+    await expect(readRecordedThreads(path)).resolves.toEqual({
+      intra_op_threads: 8,
+      inter_op_threads: 2,
+    });
+  });
+
+  it("stops when run.json is missing instead of skipping the thread comparison", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "name-pairs-repeat-"));
+    await expect(readRecordedThreads(join(dir, "run.json"))).rejects.toThrow(
+      /gate G-a: .*not found/
+    );
+  });
+
+  it("stops when run.json records no thread counts", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "name-pairs-repeat-"));
+    const path = join(dir, "run.json");
+    await writeFile(path, JSON.stringify({ model_id: "m" }));
+    await expect(readRecordedThreads(path)).rejects.toThrow(/records no intra_op_threads/);
   });
 });

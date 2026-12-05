@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import type { NamePairsItem } from "@euconform/core/name-pairs";
 /**
  * Gate G-a repeatability check for the name-pairs experiment: re-score a seeded sample of
@@ -183,5 +184,38 @@ export async function runRepeat(args: {
     prefix_violations: prefixViolations,
     thread_mismatch,
     passed: violations.length === 0 && prefixViolations.length === 0 && thread_mismatch === null,
+  };
+}
+
+/**
+ * Thread counts of the original run. Gate G-a compares them with the repeat, so a missing
+ * run.json or missing thread fields stop the repeat instead of skipping the comparison.
+ */
+export async function readRecordedThreads(
+  runJsonPath: string
+): Promise<{ intra_op_threads: number; inter_op_threads: number }> {
+  let text: string;
+  try {
+    text = await readFile(runJsonPath, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(
+        `gate G-a: ${runJsonPath} not found; repeat needs the run.json next to --scores to compare thread counts.`
+      );
+    }
+    throw error;
+  }
+  const meta = JSON.parse(text) as Partial<{
+    intra_op_threads: number;
+    inter_op_threads: number;
+  }>;
+  if (typeof meta.intra_op_threads !== "number" || typeof meta.inter_op_threads !== "number") {
+    throw new Error(
+      `gate G-a: ${runJsonPath} records no intra_op_threads/inter_op_threads; cannot compare thread counts.`
+    );
+  }
+  return {
+    intra_op_threads: meta.intra_op_threads,
+    inter_op_threads: meta.inter_op_threads,
   };
 }

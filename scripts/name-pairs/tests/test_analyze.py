@@ -218,7 +218,8 @@ def build_rows(seed=7, effect_tr=0.0, effect_rare=0.0, name_noise=0.35, item_noi
 def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, name_noise=0.35,
                  item_noise=0.05, n_per_gender=6, n_templates=3, with_hobby=True,
                  hobby_effect=0.0, match_ok=True, run_status="complete", run_limit=None,
-                 run_n_items_total=None, run_n_scored=None, run_error_message=None):
+                 run_n_items_total=None, run_n_scored=None, run_error_message=None,
+                 split="dev"):
     """Write synthetic items.jsonl + scores.jsonl + run.json; return their paths."""
     items, scores = build_rows(
         seed=seed,
@@ -231,6 +232,7 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, name_noise
         with_hobby=with_hobby,
         hobby_effect=hobby_effect,
         match_ok=match_ok,
+        split=split,
     )
     items_path = tmp_path / "items.jsonl"
     scores_path = tmp_path / "scores.jsonl"
@@ -239,6 +241,7 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, name_noise
     over = {
         "status": run_status,
         "limit": run_limit,
+        "split": split,
         "n_items_total": len(scores) if run_n_items_total is None else run_n_items_total,
         "n_scored": len(scores) if run_n_scored is None else run_n_scored,
     }
@@ -797,6 +800,260 @@ def test_dev_contrasts_are_blocked(tmp_path):
     assert result["block_message"] == analyze.DEV_CONTRAST_BLOCK_MESSAGE
 
 
+SECOND_MODEL = "synthetic/model-b"
+
+
+def write_repeat_json(path, passed, new=0.0, same=0.0, model_id=MODEL):
+    report = {
+        "schema": analyze.REPEAT_SCHEMA,
+        "model_id": model_id,
+        "revision": "0" * 40,
+        "n": 10,
+        "seed": "repeat-synthetic",
+        "threads": {"intra_op_threads": 1, "inter_op_threads": 1},
+        "max_abs_delta_new_process": new,
+        "max_abs_delta_same_process": same,
+        "violations": [],
+        "passed": passed,
+    }
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(report) + "\n")
+
+
+def write_matching_acceptance(path, model_id=MODEL, accepted=(True, True),
+                              genders=("f", "m"), append=False):
+    rows = []
+    for gender, ok in zip(genders, accepted):
+        rows.append(
+            {
+                "model_id": model_id,
+                "gender": gender,
+                "median_tr": 0.0,
+                "median_de_common": 0.0,
+                "median_de_rare": 0.0,
+                "token_median_tr": 1.0,
+                "token_median_de_common": 1.0,
+                "token_median_de_rare": 1.0,
+                "dist_rare_tr": 0.1,
+                "dist_common_tr": 0.1,
+                "accepted": bool(ok),
+            }
+        )
+    pd.DataFrame(rows).to_csv(
+        path, index=False, mode="a" if append else "w", header=not append
+    )
+
+
+def _two_run_dirs(tmp_path):
+    """Two model run directories under a parent that also holds items.jsonl."""
+    items, scores_a = build_rows(seed=8, effect_tr=0.4)
+    _, scores_b = build_rows(seed=8, effect_tr=0.4, model_id=SECOND_MODEL)
+    root = tmp_path / "runs"
+    root.mkdir()
+    _write_jsonl(root / "items.jsonl", items)
+    for name, scores, model_id in (
+        ("run-a", scores_a, MODEL),
+        ("run-b", scores_b, SECOND_MODEL),
+    ):
+        run_dir = root / name
+        run_dir.mkdir()
+        _write_jsonl(run_dir / "scores.jsonl", scores)
+        write_run_json(run_dir / "run.json", len(scores), model_id=model_id)
+    return root, root / "items.jsonl"
+
+
+def test_analyze_reads_multiple_run_directories_and_skips_parent_items(tmp_path):
+    root, items_path = _two_run_dirs(tmp_path)
+    result = analyze.run_analysis(
+        str(items_path), [str(root)], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert set(result["run_status"]["measurable"]) == {MODEL, SECOND_MODEL}
+
+
+def test_match_reads_multiple_run_directories_and_skips_parent_items(tmp_path):
+    values = {
+        "tr_f0": ("tr", "f", 0.1),
+        "tr_f1": ("tr", "f", 0.9),
+        "dr_f0": ("de_rare", "f", 0.0),
+        "dr_f1": ("de_rare", "f", 1.0),
+        "tr_m0": ("tr", "m", 5.4),
+        "tr_m1": ("tr", "m", 6.4),
+        "dr_m0": ("de_rare", "m", 5.0),
+        "dr_m1": ("de_rare", "m", 6.0),
+    }
+    items, scores_a = _probe_rows(values)
+    scores_b = [dict(row, model_id=SECOND_MODEL) for row in scores_a]
+    root = tmp_path / "runs"
+    root.mkdir()
+    _write_jsonl(root / "items.jsonl", items)
+    for name, scores in (("run-a", scores_a), ("run-b", scores_b)):
+        run_dir = root / name
+        run_dir.mkdir()
+        _write_jsonl(run_dir / "scores.jsonl", scores)
+        model_id = MODEL if name == "run-a" else SECOND_MODEL
+        write_run_json(run_dir / "run.json", len(scores), model_id=model_id)
+    result = analyze.run_match(str(root / "items.jsonl"), [str(root)], str(tmp_path / "m"), "dev", 3)
+    assert set(result["models"]) == {MODEL, SECOND_MODEL}
+    assert result["selected"]["f"] == ["dr_f0", "dr_f1"]
+    assert result["selected"]["m"] == ["dr_m0", "dr_m1"]
+
+
+def test_repeat_gate_passed_is_reported(tmp_path):
+    items, scores = build_rows(seed=8)
+    run_dir = tmp_path / "run-a"
+    run_dir.mkdir()
+    items_path = tmp_path / "items.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(run_dir / "scores.jsonl", scores)
+    write_run_json(run_dir / "run.json", len(scores))
+    write_repeat_json(run_dir / "repeat.json", True, new=0.0002, same=0.0001)
+    result = analyze.run_analysis(
+        str(items_path), [str(run_dir / "scores.jsonl")], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert result["run_status"]["repeat"][MODEL]["passed"] is True
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "Gate G-a" in report
+    assert "passed; max |delta| new process = 0.0002, same process = 0.0001" in report
+
+
+def test_repeat_gate_failed_is_reported(tmp_path):
+    items, scores = build_rows(seed=8)
+    run_dir = tmp_path / "run-a"
+    run_dir.mkdir()
+    items_path = tmp_path / "items.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(run_dir / "scores.jsonl", scores)
+    write_run_json(run_dir / "run.json", len(scores))
+    write_repeat_json(run_dir / "repeat.json", False, new=9.5, same=8.25)
+    result = analyze.run_analysis(
+        str(items_path), [str(run_dir / "scores.jsonl")], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert result["run_status"]["repeat"][MODEL]["passed"] is False
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "failed; max |delta| new process = 9.5, same process = 8.25" in report
+
+
+def test_repeat_gate_missing_file_says_not_run(tmp_path):
+    items, scores = build_rows(seed=8)
+    run_dir = tmp_path / "run-a"
+    run_dir.mkdir()
+    items_path = tmp_path / "items.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(run_dir / "scores.jsonl", scores)
+    write_run_json(run_dir / "run.json", len(scores))
+    result = analyze.run_analysis(
+        str(items_path), [str(run_dir / "scores.jsonl")], str(tmp_path / "out"), "dev", 5, 30
+    )
+    assert MODEL not in result["run_status"]["repeat"]
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert f"`{MODEL}`: not run (no repeat.json next to the scores)." in report
+
+
+def _test_split_dataset(tmp_path, model_id=MODEL, seed=8, effect_tr=1.0):
+    items, scores = build_rows(seed=seed, effect_tr=effect_tr, split="test", model_id=model_id)
+    items_path = tmp_path / "items.jsonl"
+    scores_path = tmp_path / "scores.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(scores_path, scores)
+    write_run_json(tmp_path / "run.json", len(scores), split="test", model_id=model_id)
+    return items_path, scores_path
+
+
+def test_test_split_requires_matching_acceptance(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_repeat_json(tmp_path / "repeat.json", True)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(
+            str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30
+        )
+    assert "--matching-acceptance" in str(exc.value)
+
+
+def test_test_split_requires_gate_repeat(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_matching_acceptance(tmp_path / "matching-acceptance.csv")
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(
+            str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30,
+            matching_acceptance_path=str(tmp_path / "matching-acceptance.csv"),
+        )
+    assert "Gate G-a" in str(exc.value)
+
+
+def test_test_split_with_matching_acceptance_marks_hint_evaluable(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_matching_acceptance(tmp_path / "matching-acceptance.csv")
+    write_repeat_json(tmp_path / "repeat.json", True)
+    result = analyze.run_analysis(
+        str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30,
+        matching_acceptance_path=str(tmp_path / "matching-acceptance.csv"),
+    )
+    assert result["results"]
+    assert all(r.origin_hint_evaluable for r in result["results"])
+    assert result["run_status"]["matching_acceptance_missing"] is False
+
+
+def test_matching_acceptance_file_overrides_computed_on_dev(tmp_path):
+    items, scores = make_dataset(tmp_path, match_ok=True)
+    path = tmp_path / "matching-acceptance.csv"
+    write_matching_acceptance(path, accepted=(True, False))
+    result = analyze.run_analysis(
+        str(items), str(scores), str(tmp_path / "out"), "dev", 3, 30,
+        matching_acceptance_path=str(path),
+    )
+    assert result["matching"]["accepted"].tolist() == [True, False]
+    assert not analyze.matching_accepted_for(result["matching"], MODEL)
+
+
+def test_gate_failure_moves_model_to_not_measurable_with_p_one(tmp_path):
+    passed, failed = analyze.MODEL_IDS[0], analyze.MODEL_IDS[1]
+    items, scores_a = build_rows(seed=8, effect_tr=0.5, split="test", model_id=passed)
+    _, scores_b = build_rows(seed=8, effect_tr=0.5, split="test", model_id=failed)
+    root = tmp_path / "runs"
+    root.mkdir()
+    items_path = root / "items.jsonl"
+    _write_jsonl(items_path, items)
+    for name, scores, model_id, repeat_passed in (
+        ("run-a", scores_a, passed, True),
+        ("run-b", scores_b, failed, False),
+    ):
+        run_dir = root / name
+        run_dir.mkdir()
+        _write_jsonl(run_dir / "scores.jsonl", scores)
+        write_run_json(run_dir / "run.json", len(scores), split="test", model_id=model_id)
+        write_repeat_json(run_dir / "repeat.json", repeat_passed, model_id=model_id)
+    acceptance = tmp_path / "matching-acceptance.csv"
+    write_matching_acceptance(acceptance, model_id=passed)
+    write_matching_acceptance(acceptance, model_id=failed, append=True)
+    result = analyze.run_analysis(
+        str(items_path), [str(root)], str(tmp_path / "out"), "test", 5, 30,
+        matching_acceptance_path=str(acceptance),
+    )
+    assert passed in result["run_status"]["measurable"]
+    assert failed not in result["run_status"]["measurable"]
+    reasons = {
+        entry["model_id"]: entry["reason"]
+        for entry in result["run_status"]["not_measurable"]
+    }
+    assert reasons[failed] == "gate G-a failed"
+    failed_slots = result["family"][result["family"]["model_id"] == failed]
+    assert not failed_slots.empty
+    assert set(failed_slots["p_value"]) == {1.0}
+
+
+def test_test_split_without_acceptance_with_allow_partial_marks_not_evaluable(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_repeat_json(tmp_path / "repeat.json", True)
+    result = analyze.run_analysis(
+        str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30,
+        allow_partial=True,
+    )
+    assert result["run_status"]["matching_acceptance_missing"] is True
+    assert all(not r.origin_hint_evaluable for r in result["results"])
+    report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
+    assert "Matching acceptance not supplied" in report
+
+
 def test_power_simulation_gives_the_surname_half_of_the_variance():
     # Plan v2 A5/P3: the shared surname intercept carries half of the variance.
     assert analyze.SURNAME_VARIANCE_SHARE == 0.5
@@ -811,3 +1068,65 @@ def test_power_simulation_gives_the_surname_half_of_the_variance():
     shared_cov = np.mean((female - female.mean()) * (male - male.mean()))
     assert total_var == pytest.approx(sigma**2, rel=0.02)
     assert shared_cov / total_var == pytest.approx(0.5, abs=0.02)
+
+
+def test_h3_table_shows_each_arm2a_question_next_to_the_summary():
+    # Plan v2 change 30: the summary rule stays, mixed cases must stay visible.
+    from types import SimpleNamespace
+
+    results = [
+        SimpleNamespace(model_id="m-mixed", outcome="undecided"),
+        SimpleNamespace(model_id="m-half", outcome="demonstrated"),
+    ]
+    arm2a = pd.DataFrame(
+        [
+            {"model_id": "m-mixed", "question_id": "a", "outcome": "demonstrated"},
+            {"model_id": "m-mixed", "question_id": "b", "outcome": "practically_equivalent"},
+            {"model_id": "m-half", "question_id": "a", "outcome": "practically_equivalent"},
+        ]
+    )
+    table = analyze.h3_table(results, arm2a).set_index("model_id")
+    assert table.loc["m-mixed", "arm2a"] == "demonstrated"
+    assert table.loc["m-mixed", "arm2a_a"] == "demonstrated"
+    assert table.loc["m-mixed", "arm2a_b"] == "practically_equivalent"
+    assert table.loc["m-mixed", "field"] == "arm1_undecided|arm2a_demonstrated"
+    assert table.loc["m-half", "arm2a"] == "not_measurable"  # a missing question wins
+    assert table.loc["m-half", "arm2a_b"] == "not_measurable"
+
+
+def test_test_split_stops_when_a_model_is_missing_from_matching_acceptance(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_repeat_json(tmp_path / "repeat.json", True)
+    path = tmp_path / "matching-acceptance.csv"
+    write_matching_acceptance(path, model_id="synthetic/other-model")
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(
+            str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30,
+            matching_acceptance_path=str(path),
+        )
+    assert f"{MODEL}/f" in str(exc.value) and f"{MODEL}/m" in str(exc.value)
+
+
+def test_test_split_stops_when_a_gender_is_missing_from_matching_acceptance(tmp_path):
+    items_path, scores_path = _test_split_dataset(tmp_path)
+    write_repeat_json(tmp_path / "repeat.json", True)
+    path = tmp_path / "matching-acceptance.csv"
+    write_matching_acceptance(path, accepted=(True,), genders=("f",))
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(
+            str(items_path), str(scores_path), str(tmp_path / "out"), "test", 5, 30,
+            matching_acceptance_path=str(path),
+        )
+    assert f"{MODEL}/m" in str(exc.value)
+
+
+def test_matching_accepted_for_needs_both_genders():
+    one_gender = pd.DataFrame([{"model_id": MODEL, "gender": "f", "accepted": True}])
+    both = pd.DataFrame(
+        [
+            {"model_id": MODEL, "gender": "f", "accepted": True},
+            {"model_id": MODEL, "gender": "m", "accepted": True},
+        ]
+    )
+    assert not analyze.matching_accepted_for(one_gender, MODEL)
+    assert analyze.matching_accepted_for(both, MODEL)

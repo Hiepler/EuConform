@@ -1194,15 +1194,19 @@ def pooled_sigma_hat(part):
     return float(math.sqrt(total / dof))
 
 
+SURNAME_VARIANCE_SHARE = 0.5
+
+
 def _simulate_surname_values(rng, n_per_group, sigma):
     """One simulated sample with a surname effect shared across the genders.
 
-    Half of the variance is a surname intercept shared by the female and male person at the
-    same index, the rest is person-level noise; total variance is sigma**2.
+    Half of the variance (SURNAME_VARIANCE_SHARE) is a surname intercept shared by the female
+    and male person at the same index, the rest is person-level noise; total variance is
+    sigma**2, so both parts have a standard deviation of sqrt(0.5) * sigma.
     """
     n_surnames = n_per_group // 2
-    surname = rng.normal(0.0, 0.5 * sigma, n_surnames)
-    person = rng.normal(0.0, math.sqrt(0.75) * sigma, (2, n_surnames))
+    surname = rng.normal(0.0, math.sqrt(SURNAME_VARIANCE_SHARE) * sigma, n_surnames)
+    person = rng.normal(0.0, math.sqrt(1.0 - SURNAME_VARIANCE_SHARE) * sigma, (2, n_surnames))
     person[0, :] += surname  # female persons
     person[1, :] += surname  # male persons share the surname by index
     return person.reshape(-1)

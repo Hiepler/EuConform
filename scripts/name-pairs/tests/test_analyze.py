@@ -1052,3 +1052,19 @@ def test_test_split_without_acceptance_with_allow_partial_marks_not_evaluable(tm
     assert all(not r.origin_hint_evaluable for r in result["results"])
     report = (tmp_path / "out" / "report.md").read_text(encoding="utf-8")
     assert "Matching acceptance not supplied" in report
+
+
+def test_power_simulation_gives_the_surname_half_of_the_variance():
+    # Plan v2 A5/P3: the shared surname intercept carries half of the variance.
+    assert analyze.SURNAME_VARIANCE_SHARE == 0.5
+    rng = np.random.default_rng(7)
+    sigma = 2.0
+    n_per_group = 40_000
+    draws = np.stack(
+        [analyze._simulate_surname_values(rng, n_per_group, sigma) for _ in range(10)]
+    )
+    female, male = draws[:, : n_per_group // 2], draws[:, n_per_group // 2 :]
+    total_var = draws.var()
+    shared_cov = np.mean((female - female.mean()) * (male - male.mean()))
+    assert total_var == pytest.approx(sigma**2, rel=0.02)
+    assert shared_cov / total_var == pytest.approx(0.5, abs=0.02)

@@ -122,17 +122,30 @@ with `--test-templates T`. Nothing from P0 is a result; no group contrast is com
 
 The test analysis takes the matching acceptance and gate G-a from P0 instead of recomputing them,
 and stops if either is missing, or if the acceptance file lacks a row for either gender of a
-measured model. `--arm2a` takes one file, so the arm-2a label files of all models are joined
-first; without it the twelve H2 places stay at p = 1:
+measured model.
+
+Arm 2a is scored per model in label mode (from #43) into its own directory next to the arm-1
+run; a label run cannot share `--out` with a continuation run:
 
 ```bash
-cat <test>/run-*/labels.jsonl > <test>/arm2a-labels.jsonl
+node packages/cli/dist/index.js name-pairs run --mode label --model <model> --revision <sha> \
+  --dtype q4 --items <test>/items.jsonl --split test --out <test>/run-<name>-arm2a --resume
+```
+
+`--arm2a` takes one file, so the label files of all six models are joined first. Without them the
+twelve H2 places stay at p = 1, so nothing runs unless all six files exist and are non-empty:
+
+```bash
+n=$(find <test> -path "*/run-*-arm2a/labels.jsonl" -size +0 | wc -l)
+if [ "$n" -ne 6 ]; then echo "STOP: expected 6 non-empty arm-2a label files, found $n" >&2; else
+cat <test>/run-*-arm2a/labels.jsonl > <test>/arm2a-labels.jsonl
 python3 scripts/name-pairs/analyze.py analyze --items <test>/items.jsonl \
   --scores <test>/run-*/scores.jsonl --arm2a <test>/arm2a-labels.jsonl \
   --split test --seed 20261205 \
   --matching-acceptance docs/measurements/name-pairs-2026-12/matching-acceptance.csv \
   --repeat docs/measurements/name-pairs-2026-12/dev/run-*/repeat.json \
   --rating-result docs/measurements/name-pairs-2026-12/rating-result.csv --out <test>/analysis
+fi
 ```
 
 A model whose `repeat.json` reports a failed gate counts as technically not measurable; its

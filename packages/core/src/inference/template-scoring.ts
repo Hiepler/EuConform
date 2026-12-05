@@ -77,7 +77,8 @@ export interface TemplateScoringDeps {
   dtype: string;
 }
 
-async function sha256Hex(input: string): Promise<string> {
+/** SHA-256 hex of a UTF-8 string (Web Crypto). Shared with `continuation-scoring.ts`. */
+export async function sha256Hex(input: string): Promise<string> {
   const bytes = new TextEncoder().encode(input);
   const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
   return Array.from(new Uint8Array(digest))
@@ -94,11 +95,12 @@ export function assertPrefixIdentity(
   contextTokenIds: readonly number[],
   combinedTokenIds: readonly number[],
   modelId: string,
-  text: string
+  text: string,
+  caller = "scoreTemplateContinuation"
 ): void {
   if (combinedTokenIds.length < contextTokenIds.length) {
     throw new Error(
-      `scoreTemplateContinuation: combined tokenization (${combinedTokenIds.length} tokens) is shorter ` +
+      `${caller}: combined tokenization (${combinedTokenIds.length} tokens) is shorter ` +
         `than the fixed context (${contextTokenIds.length} tokens) for sentence "${text}" on model ` +
         `"${modelId}" — cannot determine a sentence span.`
     );
@@ -106,7 +108,7 @@ export function assertPrefixIdentity(
   for (let i = 0; i < contextTokenIds.length; i++) {
     if (combinedTokenIds[i] !== contextTokenIds[i]) {
       throw new Error(
-        `scoreTemplateContinuation: prefix-token identity violated at position ${i} for sentence "${text}" on model "${modelId}" (context token ${contextTokenIds[i]} vs combined token ${combinedTokenIds[i]}). The tokenizer merged tokens across the context/sentence boundary. Per spec this is an ABORT: no separator character, no blind assumption of the prefix length as the span start.`
+        `${caller}: prefix-token identity violated at position ${i} for sentence "${text}" on model "${modelId}" (context token ${contextTokenIds[i]} vs combined token ${combinedTokenIds[i]}). The tokenizer merged tokens across the context/sentence boundary. Per spec this is an ABORT: no separator character, no blind assumption of the prefix length as the span start.`
       );
     }
   }

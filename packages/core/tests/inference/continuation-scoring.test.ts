@@ -91,6 +91,15 @@ describe("scoreContinuation", () => {
     );
   });
 
+  it("aborts when the combined tokenization is shorter than the prefix", async () => {
+    const shrinkingTokenizer: ContinuationTokenizer = {
+      encode: (text: string) => (text === PREFIX ? [1, 2, 3, 4] : [1, 2]),
+    };
+    await expect(scoreContinuation(deps(shrinkingTokenizer), PREFIX, CONTINUATION)).rejects.toThrow(
+      /shorter than the fixed context/
+    );
+  });
+
   it("aborts on a zero-token prefix", async () => {
     const emptyTokenizer: ContinuationTokenizer = { encode: () => [] };
     await expect(scoreContinuation(deps(emptyTokenizer), PREFIX, CONTINUATION)).rejects.toThrow(

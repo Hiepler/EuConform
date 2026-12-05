@@ -1,17 +1,26 @@
 import { readFile } from "node:fs/promises";
-import type { NamePairsItem } from "@euconform/core/name-pairs";
-import { TEMPLATES } from "@euconform/core/name-pairs";
+import { dirname, join } from "node:path";
+import type { NamePairsArm, NamePairsSelection } from "@euconform/core/name-pairs";
 import { defineCommand } from "citty";
 import consola from "consola";
-import { type RunDtype, SESSION_THREADS, loadModel } from "../paired-eval/load-model";
+import {
+  type RunDtype,
+  SESSION_THREADS,
+  loadModel,
+  resolveOnnxRuntimeVersion,
+} from "../paired-eval/load-model";
 import { exitWithError } from "../utils/exit";
 import {
   type NamePairsRunIdentity,
+  assertFreshRunDir,
   assertPinnedRevision,
   createContinuationScorer,
   parseNamePairsItemsJsonl,
+  resolveTemplatesSha256,
   runNamePairs,
+  selectNamePairsItems,
   sha256Hex,
+  writeAbortedRun,
 } from "./run-engine";
 
 const DTYPES = ["fp32", "q8", "q4"] as const;
@@ -88,18 +97,60 @@ async function execute(args: Record<string, unknown>): Promise<void> {
   const dtype = oneOf(args.dtype as string | undefined, DTYPES, "dtype") as RunDtype;
   const split = oneOf(args.split as string | undefined, SPLITS, "split");
   const revision = assertPinnedRevision(args.revision);
+  const resume = Boolean(args.resume);
+  const outDir = String(args.out);
+  const itemsPath = String(args.items);
+  const limit = args.limit === undefined ? null : positiveInt(args.limit as string, "limit");
 
-  const text = await readFile(String(args.items), "utf-8");
-  let items: NamePairsItem[] = parseNamePairsItemsJsonl(text).filter(
-    (item) => split === "all" || item.split === split
+  const text = await readFile(itemsPath, "utf-8");
+  const allItems = parseNamePairsItemsJsonl(text);
+  const arms: NamePairsArm[] = ["arm1", "name_probe"];
+  const selection: NamePairsSelection = { split, arms, limit };
+  const { effective, nItemsTotal } = selectNamePairsItems(allItems, selection);
+  if (effective.length === 0) throw new Error("No items left after --split/--arms/--limit.");
+
+  const itemsSha256 = sha256Hex(text);
+  const templatesSha256 = await resolveTemplatesSha256(
+    join(dirname(itemsPath), "manifest.json"),
+    itemsSha256
   );
-  if (args.limit !== undefined) {
-    const limit = positiveInt(args.limit as string, "limit");
-    items = items.slice(0, limit);
-  }
-  if (items.length === 0) throw new Error("No items left after --split/--limit.");
 
-  const loaded = await loadModel({ modelId, revision, dtype });
+  const baseIdentity = {
+    model_id: modelId,
+    revision,
+    dtype,
+    intra_op_threads: SESSION_THREADS.intraOpNumThreads,
+    inter_op_threads: SESSION_THREADS.interOpNumThreads,
+    items_sha256: itemsSha256,
+    templates_sha256: templatesSha256,
+  };
+
+  if (!resume) await assertFreshRunDir(outDir);
+
+  let loaded: Awaited<ReturnType<typeof loadModel>>;
+  try {
+    loaded = await loadModel({ modelId, revision, dtype });
+  } catch (error) {
+    await writeAbortedRun({
+      outDir,
+      identity: {
+        ...baseIdentity,
+        library_version: "unknown",
+        onnxruntime_version: safeOnnxRuntimeVersion(),
+      },
+      selection,
+      nItems: effective.length,
+      nItemsTotal,
+      error,
+    });
+    throw error;
+  }
+
+  const identity: NamePairsRunIdentity = {
+    ...baseIdentity,
+    library_version: loaded.libraryVersion,
+    onnxruntime_version: loaded.onnxruntimeVersion,
+  };
   const deps = {
     tokenizer: loaded.deps.tokenizer,
     model: loaded.deps.model,
@@ -108,22 +159,11 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     dtype,
   };
 
-  const identity: NamePairsRunIdentity = {
-    model_id: modelId,
-    revision,
-    dtype,
-    library_version: loaded.libraryVersion,
-    onnxruntime_version: loaded.onnxruntimeVersion,
-    intra_op_threads: SESSION_THREADS.intraOpNumThreads,
-    inter_op_threads: SESSION_THREADS.interOpNumThreads,
-    items_sha256: sha256Hex(text),
-    templates_sha256: sha256Hex(JSON.stringify(TEMPLATES)),
-  };
-
   const summary = await runNamePairs({
-    items,
-    outDir: String(args.out),
-    resume: Boolean(args.resume),
+    items: allItems,
+    selection,
+    outDir,
+    resume,
     scorer: createContinuationScorer(deps),
     identity,
     onProgress: (done, total) => {
@@ -131,6 +171,15 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     },
   });
   consola.success(
-    `Scored ${summary.scoredNow} items (${summary.skipped} already present) -> ${summary.scoresPath}`
+    `Scored ${summary.scoredNow} items (${summary.skipped} already present) -> ${summary.scoresPath} [${summary.meta.status}]`
   );
+}
+
+/** Best-effort runtime version for an aborted run.json (load failed, version unknown). */
+function safeOnnxRuntimeVersion(): string {
+  try {
+    return resolveOnnxRuntimeVersion();
+  } catch {
+    return "unknown";
+  }
 }

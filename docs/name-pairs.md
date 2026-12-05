@@ -74,9 +74,12 @@ duplicating rows.
   ends with one. `arm2a` fields are reserved but no arm2a items are generated here.
 - `scores.jsonl`: `item_id, model_id, revision, dtype, logprob_sum, n_prefix_tokens,
   n_continuation_tokens, continuation_token_ids_sha256, prefix_sha256, latency_ms`.
-- `run.json`: schema `euconform.name-pairs.run/v1`, status, model and revision, dtype,
-  library/runtime versions, threads, item and template hashes, timestamps, `n_items`,
-  `n_scored`.
+- `run.json`: schema `euconform.name-pairs.run/v1`, status (`running`, `complete`,
+  `partial`, `aborted`), model and revision, dtype, library/runtime versions, threads,
+  item and template hashes (the template hash comes from the generator's `manifest.json`),
+  the covered `split`, `arms`, `limit`, timestamps, `n_items`, `n_items_total` (matching
+  items without the limit), `n_scored` and `error_message`. A run is `complete` only without
+  a limit and when every matching item was scored; a `--limit` run ends `partial`.
 
 ## Data status
 

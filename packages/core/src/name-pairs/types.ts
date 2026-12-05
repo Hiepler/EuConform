@@ -101,7 +101,14 @@ export interface NamePairsManifest {
 /** `run.json` schema id for the name-pairs runner. */
 export const NAME_PAIRS_RUN_SCHEMA = "euconform.name-pairs.run/v1";
 
-export type NamePairsRunStatus = "running" | "complete" | "aborted";
+export type NamePairsRunStatus = "running" | "complete" | "partial" | "aborted";
+
+/** What slice of the item file a run covers; `--resume` must find it unchanged. */
+export interface NamePairsSelection {
+  split: "dev" | "test" | "all";
+  arms: NamePairsArm[];
+  limit: number | null;
+}
 
 /** `run.json`: identifies a run so a `--resume` cannot silently mix measurements. */
 export interface NamePairsRunMeta {
@@ -117,11 +124,20 @@ export interface NamePairsRunMeta {
   inter_op_threads: number;
   /** SHA-256 of the exact `items.jsonl` that was read. */
   items_sha256: string;
-  /** SHA-256 of the shipped templates file the items were generated from. */
+  /** SHA-256 of the templates the items were generated from (from `manifest.json`). */
   templates_sha256: string;
+  /** Split this run covers. */
+  split: "dev" | "test" | "all";
+  /** Arms this run covers, sorted. */
+  arms: NamePairsArm[];
+  /** `--limit` cap on the items scored, or null for no cap. */
+  limit: number | null;
   started_at: string;
   finished_at: string | null;
+  /** Items scored in this run (after split/arms/limit). */
   n_items: number;
+  /** Items in the file matching split/arms without the limit. */
+  n_items_total: number;
   n_scored: number;
   /** Only on an aborted run: the failing item and message, or the load error. */
   error_message: string | null;

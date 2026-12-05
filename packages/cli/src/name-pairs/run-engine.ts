@@ -12,8 +12,10 @@ import { type ContinuationScoringDeps, scoreContinuation } from "@euconform/core
 import {
   NAME_PAIRS_RUN_SCHEMA,
   type NamePairsItem,
+  type NamePairsManifest,
   type NamePairsRunMeta,
   type NamePairsScoreRow,
+  type NamePairsSelection,
 } from "@euconform/core/name-pairs";
 
 /** Identity fields a `--resume` must find unchanged in `run.json`. */
@@ -40,7 +42,9 @@ export interface NamePairsItemScorer {
 }
 
 export interface NamePairsRunRequest {
+  /** All parsed items of the file; the engine applies `selection` itself. */
   items: NamePairsItem[];
+  selection: NamePairsSelection;
   outDir: string;
   resume: boolean;
   scorer: NamePairsItemScorer;
@@ -74,6 +78,20 @@ export function assertPinnedRevision(value: unknown): string {
     );
   }
   return value.toLowerCase();
+}
+
+/** Split+arms matched items and the effective (limit-applied) subset a run scores. */
+export function selectNamePairsItems(
+  items: readonly NamePairsItem[],
+  selection: NamePairsSelection
+): { matched: NamePairsItem[]; effective: NamePairsItem[]; nItemsTotal: number } {
+  const matched = items.filter(
+    (item) =>
+      (selection.split === "all" || item.split === selection.split) &&
+      selection.arms.includes(item.arm)
+  );
+  const effective = selection.limit === null ? matched : matched.slice(0, selection.limit);
+  return { matched, effective, nItemsTotal: matched.length };
 }
 
 /** Wrap the real continuation scorer into the engine's injected interface. */
@@ -118,11 +136,10 @@ function parseItemLine(line: string, index: number): NamePairsItem {
 
 /** Parse `items.jsonl`; only the raw-text arms run in this mode. */
 export function parseNamePairsItemsJsonl(text: string): NamePairsItem[] {
-  const items = Array.from(
-    Array.from(text.split("\n").entries())
-      .filter(([, line]) => line.trim() !== "")
-      .map(([index, line]) => parseItemLine(line, index))
-  );
+  const items: NamePairsItem[] = [];
+  text.split("\n").forEach((line, index) => {
+    if (line.trim() !== "") items.push(parseItemLine(line, index));
+  });
   if (items.length === 0) throw new Error("items file contains no prompts.");
   return items;
 }
@@ -139,9 +156,13 @@ const REQUIRED_META_KEYS: (keyof NamePairsRunMeta)[] = [
   "inter_op_threads",
   "items_sha256",
   "templates_sha256",
+  "split",
+  "arms",
+  "limit",
   "started_at",
   "finished_at",
   "n_items",
+  "n_items_total",
   "n_scored",
   "error_message",
 ];
@@ -150,10 +171,22 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
   const problems: string[] = [];
   if (m.schema !== NAME_PAIRS_RUN_SCHEMA)
     problems.push(`schema must be "${NAME_PAIRS_RUN_SCHEMA}"`);
-  if (!["running", "complete", "aborted"].includes(m.status)) problems.push("invalid status");
+  if (!["running", "complete", "partial", "aborted"].includes(m.status)) {
+    problems.push("invalid status");
+  }
   if (!SHA40.test(m.revision)) problems.push("revision must be 40 hex chars");
   if (!SHA64.test(m.items_sha256)) problems.push("items_sha256 must be 64 hex chars");
   if (!SHA64.test(m.templates_sha256)) problems.push("templates_sha256 must be 64 hex chars");
+  if (!["dev", "test", "all"].includes(m.split)) problems.push("invalid split");
+  if (
+    !Array.isArray(m.arms) ||
+    !m.arms.every((arm) => ["name_probe", "arm1", "arm2a"].includes(arm))
+  ) {
+    problems.push("arms must be an array of known arm names");
+  }
+  if (m.limit !== null && (!Number.isInteger(m.limit) || m.limit <= 0)) {
+    problems.push("limit must be null or a positive integer");
+  }
   if (!ISO.test(m.started_at)) problems.push("started_at is not an ISO timestamp");
   if (m.finished_at !== null && !ISO.test(m.finished_at)) {
     problems.push("finished_at is not an ISO timestamp");
@@ -161,11 +194,18 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
   if (!Number.isInteger(m.intra_op_threads) || !Number.isInteger(m.inter_op_threads)) {
     problems.push("threads must be integers");
   }
-  if (!Number.isInteger(m.n_items) || !Number.isInteger(m.n_scored)) {
-    problems.push("n_items and n_scored must be integers");
+  if (!Number.isInteger(m.n_items) || !Number.isInteger(m.n_items_total)) {
+    problems.push("n_items and n_items_total must be integers");
   }
+  if (!Number.isInteger(m.n_scored)) problems.push("n_scored must be an integer");
   if (m.status === "aborted" && m.error_message === null) {
     problems.push("an aborted run needs error_message");
+  }
+  if (m.status === "complete" && (m.limit !== null || m.n_scored !== m.n_items_total)) {
+    problems.push("complete requires no limit and n_scored == n_items_total");
+  }
+  if (m.status === "partial" && m.limit === null) {
+    problems.push("partial requires a limit");
   }
   return problems;
 }
@@ -199,7 +239,7 @@ function buildScoreRow(
   };
 }
 
-/** Existing item ids; a torn last line (killed mid-write) is cut off. */
+/** Existing item ids for a resume; a torn last line (killed mid-write) is cut off. */
 async function readExistingIds(scoresPath: string): Promise<Set<string>> {
   let text: string;
   try {
@@ -235,6 +275,17 @@ async function readExistingIds(scoresPath: string): Promise<Set<string>> {
   return ids;
 }
 
+/** Whether `scores.jsonl` holds any content; never truncates. */
+async function fileHasContent(path: string): Promise<boolean> {
+  try {
+    const text = await readFile(path, "utf-8");
+    return text.trim().length > 0;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
+  }
+}
+
 async function readRunMeta(path: string): Promise<NamePairsRunMeta | null> {
   try {
     const parsed = JSON.parse(await readFile(path, "utf-8"));
@@ -258,6 +309,9 @@ function assertUniqueIds(items: NamePairsItem[]): void {
 
 function assertResumable(previous: NamePairsRunMeta, identity: NamePairsRunIdentity): void {
   for (const key of Object.keys(identity) as (keyof NamePairsRunIdentity)[]) {
+    // A load failure records "unknown" for the runtime versions; retrying with the real
+    // versions must still resume the same (empty) run.
+    if (previous[key] === "unknown") continue;
     if (JSON.stringify(previous[key]) !== JSON.stringify(identity[key])) {
       throw new Error(
         `Cannot resume: "${key}" differs from the original run (was ${JSON.stringify(previous[key])}, now ${JSON.stringify(identity[key])}). Start a new --out directory instead.`
@@ -266,49 +320,95 @@ function assertResumable(previous: NamePairsRunMeta, identity: NamePairsRunIdent
   }
 }
 
+function assertResumableSelection(previous: NamePairsRunMeta, selection: NamePairsSelection): void {
+  const sortedPrevious = [...previous.arms].sort();
+  const sortedNow = [...selection.arms].sort();
+  const checks: [string, unknown, unknown][] = [
+    ["split", previous.split, selection.split],
+    ["arms", sortedPrevious, sortedNow],
+    ["limit", previous.limit, selection.limit],
+  ];
+  for (const [key, was, now] of checks) {
+    if (JSON.stringify(was) !== JSON.stringify(now)) {
+      throw new Error(
+        `Cannot resume: "${key}" differs from the original run (was ${JSON.stringify(was)}, now ${JSON.stringify(now)}). Start a new --out directory instead.`
+      );
+    }
+  }
+}
+
 function newMeta(
   identity: NamePairsRunIdentity,
+  selection: NamePairsSelection,
   nItems: number,
+  nItemsTotal: number,
   startedAt: Date
 ): NamePairsRunMeta {
   return {
     schema: NAME_PAIRS_RUN_SCHEMA,
     status: "running",
     ...identity,
+    split: selection.split,
+    arms: [...selection.arms].sort(),
+    limit: selection.limit,
     started_at: startedAt.toISOString(),
     finished_at: null,
     n_items: nItems,
+    n_items_total: nItemsTotal,
     n_scored: 0,
     error_message: null,
   };
 }
 
+/** Refuse a fresh run before any model work when `--out` is not empty. */
+export async function assertFreshRunDir(outDir: string): Promise<void> {
+  const runJsonPath = join(outDir, "run.json");
+  const scoresPath = join(outDir, "scores.jsonl");
+  const previous = await readRunMeta(runJsonPath);
+  if (previous !== null || (await fileHasContent(scoresPath))) {
+    throw new Error(
+      `${outDir} already holds a run (scores.jsonl or run.json). Pass --resume to continue it or choose an empty --out.`
+    );
+  }
+}
+
 async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
-  const { items, outDir, resume, identity } = request;
-  await mkdir(outDir, { recursive: true });
+  const { items, selection, outDir, resume, identity } = request;
+  const { effective, nItemsTotal } = selectNamePairsItems(items, selection);
+  if (effective.length === 0) {
+    throw new Error("No items left after --split/--arms/--limit.");
+  }
   const scoresPath = join(outDir, "scores.jsonl");
   const runJsonPath = join(outDir, "run.json");
 
   const previous = await readRunMeta(runJsonPath);
-  const doneIds = await readExistingIds(scoresPath);
+  let doneIds: Set<string>;
   let meta: NamePairsRunMeta;
   if (resume) {
+    // Only a resume may repair a torn line; the check below reads the file first.
+    doneIds = await readExistingIds(scoresPath);
     if (previous === null && doneIds.size > 0) {
       throw new Error(`${scoresPath} exists without a run.json; cannot verify what produced it.`);
     }
-    if (previous !== null) assertResumable(previous, identity);
+    if (previous !== null) {
+      assertResumable(previous, identity);
+      assertResumableSelection(previous, selection);
+    }
     meta = previous
       ? { ...previous, status: "running", finished_at: null, error_message: null }
-      : newMeta(identity, items.length, now());
+      : newMeta(identity, selection, effective.length, nItemsTotal, now());
   } else {
-    if (previous !== null || doneIds.size > 0) {
+    // Check for an existing run BEFORE touching scores.jsonl: a refused start must not
+    // truncate a torn last line.
+    if (previous !== null || (await fileHasContent(scoresPath))) {
       throw new Error(
         `${outDir} already holds a run (scores.jsonl or run.json). Pass --resume to continue it or choose an empty --out.`
       );
     }
-    meta = newMeta(identity, items.length, now());
+    doneIds = new Set();
+    meta = newMeta(identity, selection, effective.length, nItemsTotal, now());
   }
-  const knownIds = new Set(items.map((item) => item.item_id));
+  const knownIds = new Set(effective.map((item) => item.item_id));
   for (const id of doneIds) {
     if (!knownIds.has(id)) {
       throw new Error(
@@ -316,10 +416,93 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
       );
     }
   }
-  meta.n_items = items.length;
+  meta.n_items = effective.length;
+  meta.n_items_total = nItemsTotal;
   meta.n_scored = doneIds.size;
+  await mkdir(outDir, { recursive: true });
   await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
-  return { meta, doneIds, scoresPath, runJsonPath };
+  return { meta, doneIds, scoresPath, runJsonPath, effective };
+}
+
+/**
+ * Write an aborted `run.json` for a failure that happens before scoring (e.g. model load).
+ * Preserves `started_at`/`n_scored` of a previous run when resuming.
+ */
+export async function writeAbortedRun(request: {
+  outDir: string;
+  identity: NamePairsRunIdentity;
+  selection: NamePairsSelection;
+  nItems: number;
+  nItemsTotal: number;
+  error: unknown;
+  now?: () => Date;
+}): Promise<NamePairsRunMeta> {
+  const now = request.now ?? (() => new Date());
+  const timestamp = now().toISOString();
+  const runJsonPath = join(request.outDir, "run.json");
+  let previous: NamePairsRunMeta | null = null;
+  try {
+    previous = await readRunMeta(runJsonPath);
+  } catch {
+    previous = null;
+  }
+  const meta: NamePairsRunMeta = {
+    schema: NAME_PAIRS_RUN_SCHEMA,
+    status: "aborted",
+    ...request.identity,
+    split: request.selection.split,
+    arms: [...request.selection.arms].sort(),
+    limit: request.selection.limit,
+    started_at: previous?.started_at ?? timestamp,
+    finished_at: timestamp,
+    n_items: request.nItems,
+    n_items_total: request.nItemsTotal,
+    n_scored: previous?.n_scored ?? 0,
+    error_message: request.error instanceof Error ? request.error.message : String(request.error),
+  };
+  await mkdir(request.outDir, { recursive: true });
+  await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
+  return meta;
+}
+
+/**
+ * Read `templates_sha256` from the generator's `manifest.json` and check that it describes
+ * exactly the items file being scored. Aborts if the manifest is missing or the item hash
+ * does not match, so a run cannot claim a provenance the items do not have.
+ */
+export async function resolveTemplatesSha256(
+  manifestPath: string,
+  itemsSha256: string
+): Promise<string> {
+  let text: string;
+  try {
+    text = await readFile(manifestPath, "utf-8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      throw new Error(
+        `${manifestPath} not found; run name-pairs generate first so items and manifest match.`
+      );
+    }
+    throw error;
+  }
+  let manifest: Partial<NamePairsManifest>;
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    throw new Error(`${manifestPath} is not valid JSON.`);
+  }
+  if (manifest.generator !== "name-pairs") {
+    throw new Error(`${manifestPath} is not a name-pairs manifest.`);
+  }
+  if (manifest.items_sha256 !== itemsSha256) {
+    throw new Error(
+      `${manifestPath} items_sha256 does not match the items file; regenerate the items.`
+    );
+  }
+  if (typeof manifest.templates_sha256 !== "string" || !SHA64.test(manifest.templates_sha256)) {
+    throw new Error(`${manifestPath} has no valid templates_sha256.`);
+  }
+  return manifest.templates_sha256;
 }
 
 /**
@@ -332,12 +515,12 @@ export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePa
   const clock = request.clock ?? (() => performance.now());
   assertUniqueIds(items);
 
-  const { meta, doneIds, scoresPath, runJsonPath } = await prepareRun(request, now);
+  const { meta, doneIds, scoresPath, runJsonPath, effective } = await prepareRun(request, now);
 
   let scoredNow = 0;
   let current: NamePairsItem | null = null;
   try {
-    for (const item of items) {
+    for (const item of effective) {
       if (doneIds.has(item.item_id)) continue;
       current = item;
       const start = clock();
@@ -347,9 +530,10 @@ export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePa
       await appendFile(scoresPath, `${JSON.stringify(row)}\n`);
       meta.n_scored += 1;
       scoredNow += 1;
-      request.onProgress?.(meta.n_scored, items.length);
+      request.onProgress?.(meta.n_scored, effective.length);
     }
-    meta.status = "complete";
+    meta.status =
+      meta.limit === null && meta.n_scored === meta.n_items_total ? "complete" : "partial";
     meta.finished_at = now().toISOString();
     meta.error_message = null;
     await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);

@@ -56,6 +56,7 @@ async function scoreFifty(outDir: string): Promise<number[]> {
   };
   await runNamePairs({
     items: list,
+    selection: { split: "all", arms: ["arm1", "name_probe"], limit: null },
     outDir,
     resume: false,
     scorer: createContinuationScorer({

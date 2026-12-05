@@ -12,8 +12,35 @@ cd "$(dirname "$0")/../.."
 SEED="${NAME_PAIRS_SEED:-euconform-name-pairs-2026-12-dev}"
 OUT="${NAME_PAIRS_OUT:-docs/measurements/name-pairs-2026-12/dev}"
 CLI="node packages/cli/dist/index.js"
+MANIFEST="$OUT/manifest.json"
 
-if [ ! -f "$OUT/items.jsonl" ]; then
+sha256_file() {
+  node -e 'const c=require("crypto"),f=require("fs");process.stdout.write(c.createHash("sha256").update(f.readFileSync(process.argv[1])).digest("hex"))' "$1"
+}
+
+json_field() {
+  node -e 'const f=require("fs"),m=JSON.parse(f.readFileSync(process.argv[1],"utf8"));process.stdout.write(String(m[process.argv[2]]??""))' "$1" "$2"
+}
+
+templates_sha256() {
+  node -e 'const c=require("crypto"),f=require("fs"),t=JSON.parse(f.readFileSync(process.argv[1],"utf8"));process.stdout.write(c.createHash("sha256").update(JSON.stringify(t)).digest("hex"))' "packages/core/src/name-pairs/templates.housing.json"
+}
+
+# Reuse an existing item set only if it matches its manifest AND the manifest was generated
+# from the templates currently in this checkout. Otherwise regenerate (a stale set would
+# score models against wording that changed after the freeze).
+need_generate=1
+if [ -f "$OUT/items.jsonl" ] && [ -f "$MANIFEST" ]; then
+  if [ "$(sha256_file "$OUT/items.jsonl")" = "$(json_field "$MANIFEST" items_sha256)" ] &&
+    [ "$(json_field "$MANIFEST" templates_sha256)" = "$(templates_sha256)" ]; then
+    need_generate=0
+    echo "Reusing $OUT/items.jsonl (matches manifest and current templates)."
+  else
+    echo "Existing $OUT/items.jsonl does not match $MANIFEST or the current templates; regenerating."
+  fi
+fi
+
+if [ "$need_generate" -eq 1 ]; then
   $CLI name-pairs generate --seed "$SEED" --out "$OUT"
 fi
 

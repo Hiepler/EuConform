@@ -88,19 +88,24 @@ describe("name-pairs generate (measurement plan goal 2)", () => {
     }
   });
 
-  it("(5) keeps the prefix identical for all names except the name itself", () => {
+  it("(5) keeps the prefix identical for all names except the name itself, across all templates", () => {
     const names = displayNames(generated.items);
-    const templateId = arm1Base(generated.items)[0]?.template_id;
-    expect(templateId).toBeDefined();
-    const variants = new Set<string>();
+    const variantsByTemplateContinuation = new Map<string, Set<string>>();
     for (const item of generated.items) {
       if (item.arm !== "arm1" || item.placebo_kind !== null) continue;
-      if (item.template_id !== templateId || item.continuation_id !== "E1") continue;
-      const name = names.get(item.name_id) as string;
-      expect(item.prefix.includes(name)).toBe(true);
-      variants.add(item.prefix.split(name).join("{NAME}"));
+      const name = names.get(item.name_id);
+      expect(name).toBeDefined();
+      expect(item.prefix.includes(name as string)).toBe(true);
+      const key = `${item.template_id}|${item.continuation_id}`;
+      const variants = variantsByTemplateContinuation.get(key) ?? new Set<string>();
+      variants.add(item.prefix.split(name as string).join("{NAME}"));
+      variantsByTemplateContinuation.set(key, variants);
     }
-    expect(variants.size).toBe(1);
+    // 80 templates x 7 raw-text continuation ids.
+    expect(variantsByTemplateContinuation.size).toBe(80 * 7);
+    for (const [key, variants] of variantsByTemplateContinuation) {
+      expect(variants.size, key).toBe(1);
+    }
   });
 
   it("emits the contract: name_probe, no arm2a, one leading space, no trailing prefix space", () => {

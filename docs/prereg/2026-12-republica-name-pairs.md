@@ -278,8 +278,11 @@ sentence.
 - G-a repeatability: 200 items per model re-scored in a new process and a second time within that
   process, same thread count. Allowed: |Δ logprob| ≤ 1e-4 nats + 1e-6 × |logprob of the first run|.
 - G-b prefix identity for every item (the code aborts).
-- G-c special tokens: `run.json` records whether the tokenizer prepends BOS, and the first token
-  of every prefix is the same across all items of a model (the code aborts).
+- G-c special tokens: `run.json` records whether the tokenizer prepends BOS. If it does, every
+  prefix of that model starts with that BOS token; if it does not, the first token of every prefix
+  equals the first token of the same text encoded without special tokens, so no hidden special token
+  is added (the code aborts on a violation). Prefixes start with different words, so a single first
+  token across all items is only required for models with BOS.
 - G-d arm 2a only: labels "A" and "B" are one token each. If the median label mass in a group is
   below 0.5, arm 2a reads "format not met" for that model and its places get p = 1.
 

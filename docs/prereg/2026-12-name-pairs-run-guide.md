@@ -25,7 +25,7 @@ git switch main && git pull --ff-only
 pnpm install --frozen-lockfile
 pnpm --filter @euconform/cli build
 node packages/cli/dist/index.js name-pairs --help
-python3 -m venv .venv && . .venv/bin/activate
+python3.12 -m venv .venv && . .venv/bin/activate
 pip install -r scripts/paired-eval/requirements.txt
 python3 scripts/name-pairs/analyze.py --help
 ```
@@ -112,7 +112,7 @@ contrasts on the dev split are refused by design until the freeze (rule P4).
 - the median time per item t and the number of test templates T from rule P5,
 - the σ̂ sentence from rule P2 (whether practical equivalence is attainable),
 - gates G-a (`repeat.json`), G-b (prefix identity, enforced while running) and G-c
-  (first token constant per model, enforced while running),
+  (BOS or plain first token consistent per model, enforced while running),
 - seeds, SHA-256 of `items.jsonl` and `manifest.json`, model revisions.
 
 The test run then reuses the **same item seed** (persons and the template split depend on it)

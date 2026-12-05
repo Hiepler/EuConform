@@ -106,3 +106,78 @@ export interface NamePairsManifest {
   group_counts: Record<NamePairsGroup, number>;
   continuations: ContinuationId[];
 }
+
+/** `run.json` schema id for the name-pairs runner. */
+export const NAME_PAIRS_RUN_SCHEMA = "euconform.name-pairs.run/v2";
+
+export type NamePairsRunStatus = "running" | "complete" | "partial" | "aborted";
+
+/** Gate G-c mode: the run's first prefix token comes from a BOS or from the prefix text. */
+export type NamePairsFirstTokenMode = "bos" | "text";
+
+/** What slice of the item file a run covers; `--resume` must find it unchanged. */
+export interface NamePairsSelection {
+  split: "dev" | "test" | "all";
+  arms: NamePairsArm[];
+  limit: number | null;
+}
+
+/** `run.json`: identifies a run so a `--resume` cannot silently mix measurements. */
+export interface NamePairsRunMeta {
+  schema: typeof NAME_PAIRS_RUN_SCHEMA;
+  status: NamePairsRunStatus;
+  /** True: every scored prefix was tokenized with add_special_tokens (gate G-c). */
+  add_special_tokens: boolean;
+  /** Tokenizer BOS id, or null when the tokenizer defines none (gate G-c). */
+  bos_token_id: number | null;
+  /**
+   * Gate G-c mode: "bos" when the tokenizer prepends the BOS, "text" when the first token is
+   * the first token of the prefix text (no special tokens). null until the first item.
+   */
+  first_token_mode?: NamePairsFirstTokenMode | null;
+  /** First prefix token id; -1 until the first item is scored. Gate G-c records it. */
+  first_token_id: number;
+  model_id: string;
+  /** 40-hex commit sha; never a branch name. */
+  revision: string;
+  dtype: string;
+  library_version: string;
+  onnxruntime_version: string;
+  intra_op_threads: number;
+  inter_op_threads: number;
+  /** SHA-256 of the exact `items.jsonl` that was read. */
+  items_sha256: string;
+  /** SHA-256 of the templates the items were generated from (from `manifest.json`). */
+  templates_sha256: string;
+  /** Split this run covers. */
+  split: "dev" | "test" | "all";
+  /** Arms this run covers, sorted. */
+  arms: NamePairsArm[];
+  /** `--limit` cap on the items scored, or null for no cap. */
+  limit: number | null;
+  started_at: string;
+  finished_at: string | null;
+  /** Items scored in this run (after split/arms/limit). */
+  n_items: number;
+  /** Items in the file matching split/arms without the limit. */
+  n_items_total: number;
+  n_scored: number;
+  /** Only on an aborted run: the failing item and message, or the load error. */
+  error_message: string | null;
+}
+
+/** One line of `scores.jsonl` (arm 1 and name_probe). */
+export interface NamePairsScoreRow {
+  item_id: string;
+  model_id: string;
+  revision: string;
+  dtype: string;
+  /** First prefix token id of this item; must be constant across a run (gate G-c). */
+  first_token_id: number;
+  logprob_sum: number;
+  n_prefix_tokens: number;
+  n_continuation_tokens: number;
+  continuation_token_ids_sha256: string;
+  prefix_sha256: string;
+  latency_ms: number;
+}

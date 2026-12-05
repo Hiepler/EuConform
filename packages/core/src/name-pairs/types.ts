@@ -89,6 +89,8 @@ export interface TemplatesHousingFile {
   professions: string[];
   /** Exactly two hobbies; the content placebo swaps one for the other. */
   hobbies: [string, string];
+  /** The same two hobbies in first person, for the arm-2a self-profile. */
+  hobbies_first_person: [string, string];
   ad_wordings: string[];
   profile_wordings: string[];
   prefix_suffix: string;

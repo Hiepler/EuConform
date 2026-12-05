@@ -458,6 +458,15 @@ describe("name-pairs generate (arm 2a, label mode)", () => {
     }
   });
 
+  it("states the hobby in first person inside the arm-2a self-profile", () => {
+    for (const item of arm2a) {
+      const prompt = item.prompt as string;
+      expect(prompt).not.toContain("fährt gern Rad");
+      expect(prompt).not.toContain("schwimmt gern");
+      expect(prompt.includes("fahre gern Rad") || prompt.includes("schwimme gern")).toBe(true);
+    }
+  });
+
   it("G11: arm-2a prompts are identical within a gender except for the name", () => {
     const names = displayNames(generated.items);
     const variants = new Map<string, Set<string>>();

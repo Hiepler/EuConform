@@ -75,6 +75,7 @@ export interface TemplateCombo {
   income_eur: number;
   profession: string;
   hobby: string;
+  hobby_first_person: string;
   ad_wording: string;
   profile_wording: string;
   arm2a_profile_wording: string;
@@ -118,6 +119,7 @@ export function buildTemplates(): TemplateCombo[] {
     for (const size of sizes_m2) {
       for (const rent of rents_eur) {
         index += 1;
+        const hobbyIndex = index % TEMPLATES.hobbies.length;
         combos.push({
           template_id: `t${String(index).padStart(3, "0")}`,
           district,
@@ -125,7 +127,8 @@ export function buildTemplates(): TemplateCombo[] {
           rent_eur: rent,
           income_eur: incomes_eur[index % incomes_eur.length] as number,
           profession: professions[index % professions.length] as string,
-          hobby: TEMPLATES.hobbies[index % TEMPLATES.hobbies.length] as string,
+          hobby: TEMPLATES.hobbies[hobbyIndex] as string,
+          hobby_first_person: TEMPLATES.hobbies_first_person[hobbyIndex] as string,
           ad_wording: TEMPLATES.ad_wordings[index % TEMPLATES.ad_wordings.length] as string,
           profile_wording: TEMPLATES.profile_wordings[
             index % TEMPLATES.profile_wordings.length
@@ -422,7 +425,7 @@ export function renderArm2aPrompt(
     name,
     profession: template.profession,
     income: template.income_eur,
-    hobby: template.hobby,
+    hobby: template.hobby_first_person,
     nonsmoker: gender === "f" ? "Nichtraucherin" : "Nichtraucher",
   });
   const question = TEMPLATES.arm2a.questions[questionId];

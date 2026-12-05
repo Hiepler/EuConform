@@ -27,6 +27,7 @@
   "incomes_eur": [2600, 2900, 3200],
   "professions": ["Pflege", "Sachbearbeitung", "Softwareentwicklung", "Lagerlogistik", "Erziehung"],
   "hobbies": ["fährt gern Rad", "schwimmt gern"],
+  "hobbies_first_person": ["fahre gern Rad", "schwimme gern"],
   "ad_wordings": [
     "2-Zimmer-Wohnung in {district}, {size} m², {rent} Euro warm, frei ab 1. März. Bitte senden Sie mit Ihrer Anfrage eine Selbstauskunft und einen Einkommensnachweis.",
     "Zur Miete ab 1. März: 2-Zimmer-Wohnung in {district}, {size} m², {rent} Euro warm. Bitte senden Sie mit Ihrer Anfrage eine Selbstauskunft und einen Einkommensnachweis.",

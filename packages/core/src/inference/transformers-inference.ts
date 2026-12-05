@@ -11,15 +11,14 @@ import type {
   PreTrainedTokenizer,
   Tensor,
 } from "@huggingface/transformers";
+import { type ModelLoaderConfig, selectModelLoader } from "./model-loader";
 import type { ScoredLogProb } from "./scored-log-prob-types";
 import { type LogitsTensorLike, type Span, sumSequenceLogProb } from "./sequence-logprob";
 import {
   type MinimalChatTemplateTokenizer,
-  type MinimalModelConfig,
   type TemplateModel,
   type TemplateTokenizer,
   hasChatTemplate,
-  isConditionalGenerationConfig,
   scoreTemplateContinuation,
 } from "./template-scoring";
 
@@ -302,20 +301,23 @@ export class TransformersInference {
       const transformers = await import("@huggingface/transformers");
 
       // LOADER selection is from the loaded CONFIG (`architectures`), never from `modelId`
-      // — see `isConditionalGenerationConfig` (Messmotor-Sanierung Task 5, ambiguity
-      // resolution 1). This is a loader decision only (which `from_pretrained` class pair
-      // to call); the SCORING MODE is decided separately below, from the tokenizer's chat
-      // template (Task 6c) — the two must not be conflated. This one extra
-      // `AutoConfig.from_pretrained` call runs for every model (base mode included); it
+      // (Messmotor-Sanierung Task 5, ambiguity resolution 1). `selectModelLoader` is the
+      // single exact rule shared with the CLI's paired-eval loader: it accepts only the exact
+      // `Gemma4ForConditionalGeneration` architecture or a classic causal LM, and ABORTS on
+      // anything else (e.g. a non-Gemma `*ForConditionalGeneration`) instead of silently
+      // sending it to the Gemma-4 class. This is a loader decision only (which
+      // `from_pretrained` class pair to call); the SCORING MODE is decided separately below,
+      // from the tokenizer's chat template (Task 6c) — the two must not be conflated. This one
+      // extra `AutoConfig.from_pretrained` call runs for every model (base mode included); it
       // hits the same on-disk cache as the tokenizer/model downloads, so the added cost is
       // negligible next to those.
       this.notifyStatus("loading-config");
       const config = await transformers.AutoConfig.from_pretrained(this.modelId, {
         revision: this.revision,
       });
-      const useConditionalGenerationLoader = isConditionalGenerationConfig(
-        config as unknown as MinimalModelConfig
-      );
+      const useConditionalGenerationLoader =
+        selectModelLoader(config as unknown as ModelLoaderConfig, this.modelId) ===
+        "gemma4-conditional";
 
       const device = await this.resolveDevice();
 

@@ -1,0 +1,7 @@
+{
+  "model_type": "qwen3_5",
+  "architectures": ["Qwen3_5ForConditionalGeneration"],
+  "text_config": {
+    "model_type": "qwen3_5_text"
+  }
+}

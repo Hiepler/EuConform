@@ -1,5 +1,10 @@
 import { createRequire } from "node:module";
-import type { GreedyScoringDeps, LabelScoringDeps, SessionThreadSettings } from "@euconform/core";
+import {
+  type GreedyScoringDeps,
+  type LabelScoringDeps,
+  type SessionThreadSettings,
+  selectModelLoader,
+} from "@euconform/core";
 
 /** Thread settings of the measurement: fixed, passed to the loader and recorded verbatim. */
 export const SESSION_THREADS: SessionThreadSettings = {
@@ -48,9 +53,12 @@ export async function loadModel(args: {
   } = transformers;
   const common = { revision: args.revision };
   const config = (await AutoConfig.from_pretrained(args.modelId, common)) as unknown as {
-    architectures?: string[];
+    architectures?: readonly string[] | null;
   };
-  const conditional = (config.architectures ?? []).some((a) => a.includes("ConditionalGeneration"));
+  // Same exact rule as `TransformersInference` in core: only the exact
+  // `Gemma4ForConditionalGeneration` gets the Gemma-4 pair, `*ForCausalLM` gets
+  // AutoModelForCausalLM, and anything else aborts instead of being mis-routed here.
+  const loader = selectModelLoader(config, args.modelId);
 
   let tokenizer: Awaited<ReturnType<typeof AutoTokenizer.from_pretrained>>;
   let model: { generate: unknown } & Record<string, unknown>;
@@ -60,7 +68,7 @@ export async function loadModel(args: {
     dtype: args.dtype,
     session_options: { ...SESSION_THREADS },
   };
-  if (conditional) {
+  if (loader === "gemma4-conditional") {
     const processor = await AutoProcessor.from_pretrained(args.modelId, common);
     tokenizer = processor.tokenizer ?? (await AutoTokenizer.from_pretrained(args.modelId, common));
     model = (await Gemma4ForConditionalGeneration.from_pretrained(

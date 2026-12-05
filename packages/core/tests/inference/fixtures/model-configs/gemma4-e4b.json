@@ -1,0 +1,7 @@
+{
+  "model_type": "gemma4",
+  "architectures": ["Gemma4ForConditionalGeneration"],
+  "text_config": {
+    "model_type": "gemma4_text"
+  }
+}

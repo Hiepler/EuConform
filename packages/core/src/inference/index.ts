@@ -165,6 +165,12 @@ export {
 // Messmotor-Sanierung Task 5) can reuse the same detection `TransformersInference` uses
 // internally, instead of duplicating the architecture check.
 export { isConditionalGenerationConfig, type MinimalModelConfig } from "./template-scoring";
+export {
+  selectModelLoader,
+  GEMMA4_CONDITIONAL_ARCHITECTURE,
+  type ModelLoaderConfig,
+  type ModelLoaderKind,
+} from "./model-loader";
 // Backward-compat alias: existing consumers (apps/web, tests) import `BrowserInference`.
 export { BrowserInference } from "./browser-inference";
 export {

@@ -192,6 +192,7 @@ export {
   EMPTY_THINK_BLOCK,
   firstStandaloneLetter,
   generateGreedyAnswer,
+  resolveLabelTokenIds,
   scoreNextTokenLabels,
   scoreOptionWords,
   type GreedyAnswerResult,
@@ -208,3 +209,9 @@ export {
   type SessionThreadSettings,
   type ThinkingMode,
 } from "./label-scoring";
+export {
+  scoreContinuation,
+  type ContinuationScoreResult,
+  type ContinuationScoringDeps,
+  type ContinuationTokenizer,
+} from "./continuation-scoring";

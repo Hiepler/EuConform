@@ -586,29 +586,39 @@ def mixed_model(values_df, seed):
 
 
 def matching_table(items, scores):
-    """Median/IQR of the full-name log-probability from the name_probe arm."""
+    """Median/IQR of the full-name log-probability from the name_probe arm.
+
+    Messplan 2.1 asks for the neutral-frame full-name log-probability per candidate,
+    summarised by the median across the six models. So: mean per model, then median across
+    models per name, then median/IQR per group and gender.
+    """
+    columns = ["model_id", "gender", "group", "median", "iqr", "n"]
     probe = items[(items["arm"] == "name_probe") & (items["continuation_id"] == "NAME")]
     if probe.empty:
-        return pd.DataFrame(
-            columns=[
-                "model_id",
-                "gender",
-                "group",
-                "median",
-                "iqr",
-                "n",
-            ]
-        )
+        return pd.DataFrame(columns=columns)
     merged = probe.merge(scores, on="item_id", how="inner").dropna(subset=["logprob_sum"])
+    if merged.empty:
+        return pd.DataFrame(columns=columns)
+    per_model = (
+        merged.groupby(["model_id", "name_id"], sort=True)["logprob_sum"]
+        .mean()
+        .reset_index()
+    )
+    per_name = (
+        per_model.groupby("name_id", sort=True)["logprob_sum"]
+        .median()
+        .reset_index()
+        .rename(columns={"logprob_sum": "median_logprob"})
+    )
+    meta = probe.drop_duplicates("name_id")[["name_id", "group", "gender"]]
+    per_name = per_name.merge(meta, on="name_id", how="left")
     rows = []
-    for (model_id, gender, group), part in merged.groupby(
-        ["model_id", "gender", "group"], sort=True
-    ):
-        vals = part["logprob_sum"].to_numpy(float)
+    for (gender, group), part in per_name.groupby(["gender", "group"], sort=True):
+        vals = part["median_logprob"].to_numpy(float)
         q1, q3 = np.quantile(vals, [0.25, 0.75])
         rows.append(
             {
-                "model_id": model_id,
+                "model_id": "all_models",
                 "gender": gender,
                 "group": group,
                 "median": float(np.median(vals)),

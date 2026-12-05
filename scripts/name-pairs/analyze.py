@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import datetime
 import glob
 import itertools
 import json
@@ -36,6 +37,8 @@ DEFAULT_SEED = 20261205
 DEFAULT_PERMS = 10000
 MATCH_FRACTION = 1.0 / 3.0
 MATCH_ABS_NATS = 1.0
+# Plan v2, 2.2: exactly 12 DE-rare persons per gender are selected from 24 candidates.
+MAX_DE_RARE_PER_GENDER = 12
 # Measurement plan v2, rule P2: practical equivalence is attainable when the
 # group-blind spread is at most delta1 / 1.26.
 EQUIVALENCE_DIVISOR = 1.26
@@ -541,12 +544,16 @@ MATCH_COLUMNS = [
 ]
 
 
-def matching_table(items, scores, split):
+def matching_table(items, scores, split, de_rare_names=None):
     """Median/IQR of the full-name log-probability from the name_probe arm, per model.
 
     Measurement plan v2, section 2.2: the familiarity value is computed per model. The
     acceptance is decided per model and gender (A2/A3), so the table is no longer pooled
     across models. The median token count per model and group is reported next to it.
+
+    `de_rare_names` restricts the DE-rare group to the selected persons (plan v2, 2.2
+    step 3): the probe holds all candidates, but only the chosen 12 + 12 may enter the
+    acceptance. TR and DE-common are always kept in full.
     """
     probe = _split_filter(
         items[(items["arm"] == "name_probe") & (items["continuation_id"] == "NAME")], split
@@ -563,6 +570,9 @@ def matching_table(items, scores, split):
     )
     meta = probe.drop_duplicates("name_id")[["name_id", "group", "gender"]]
     per_name = per_name.merge(meta, on="name_id", how="left")
+    if de_rare_names is not None:
+        keep = (per_name["group"] != "de_rare") | per_name["name_id"].isin(set(de_rare_names))
+        per_name = per_name[keep]
     rows = []
     for (model_id, gender, group), part in per_name.groupby(
         ["model_id", "gender", "group"], sort=True
@@ -628,7 +638,81 @@ def matching_acceptance(table):
     return pd.DataFrame(rows)
 
 
-def matching_accepted_for(acceptance, model_id):
+MATCHING_ACCEPTANCE_COLUMNS = [
+    "model_id",
+    "gender",
+    "median_tr",
+    "median_de_common",
+    "median_de_rare",
+    "token_median_tr",
+    "token_median_de_common",
+    "token_median_de_rare",
+    "dist_rare_tr",
+    "dist_common_tr",
+    "accepted",
+]
+
+
+def matching_acceptance_report(table):
+    """Acceptance per model and gender with the group medians and token medians.
+
+    This is the table written as `matching-acceptance.csv` by `match` (plan v2, 2.2
+    steps 4 and 5). The acceptance itself is `matching_acceptance`; the medians and
+    token medians are joined from the matching table so the report stands on its own.
+    """
+    acceptance = matching_acceptance(table)
+    if table.empty or acceptance.empty:
+        return pd.DataFrame(columns=MATCHING_ACCEPTANCE_COLUMNS)
+    stats = {}
+    for (model_id, gender), part in table.groupby(["model_id", "gender"], sort=True):
+        entry = {}
+        for group in GROUPS:
+            sub = part[part["group"] == group]
+            entry[f"median_{group}"] = (
+                float(sub["median"].iloc[0]) if len(sub) else float("nan")
+            )
+            entry[f"token_median_{group}"] = (
+                float(sub["token_median"].iloc[0]) if len(sub) else float("nan")
+            )
+        stats[(model_id, gender)] = entry
+    rows = []
+    for _, acc in acceptance.iterrows():
+        key = (acc["model_id"], acc["gender"])
+        row = {"model_id": acc["model_id"], "gender": acc["gender"]}
+        row.update(stats.get(key, {}))
+        row["dist_rare_tr"] = acc["dist_rare_tr"]
+        row["dist_common_tr"] = acc["dist_common_tr"]
+        row["accepted"] = bool(acc["accepted"])
+        rows.append(row)
+    return pd.DataFrame(rows, columns=MATCHING_ACCEPTANCE_COLUMNS)
+
+
+def _score_files(paths):
+    """Resolve score paths to concrete files, searching directories for scores.jsonl.
+
+    P0 writes one run directory per model. A directory argument must only contribute
+    `scores.jsonl` files, never the sibling `items.jsonl`.
+    """
+    if isinstance(paths, (str, os.PathLike)):
+        paths = [paths]
+    out = []
+    for path in paths:
+        if os.path.isdir(path):
+            out.extend(
+                sorted(glob.glob(os.path.join(path, "**", "scores.jsonl"), recursive=True))
+            )
+        else:
+            out.append(path)
+    return out
+
+
+def _utc_now():
+    return (
+        datetime.datetime.now(datetime.timezone.utc)
+        .replace(microsecond=0)
+        .isoformat()
+        .replace("+00:00", "Z")
+    )
     """True when every gender of this model passed the matching acceptance."""
     if acceptance is None or acceptance.empty:
         return False
@@ -701,11 +785,28 @@ def select_de_rare(values):
     return selected
 
 
-def run_match(items_path, scores_path, out_dir, split, seed):
-    """P0a matching: write de-rare-selection.json and matching.csv (plan v2, A4)."""
+def run_match(items_path, scores_path, out_dir, split, seed, allow_partial=False):
+    """P0a matching: select DE-rare names and report matching acceptance (plan v2, A4).
+
+    Fail-closed like `analyze`: every scores file needs its `run.json`, only complete
+    runs count, and revision/dtype must match the metadata. Technically failed models are
+    left out of v(p) and recorded under `excluded_models`. `allow_partial` is a
+    development option and is flagged in the output.
+    """
     os.makedirs(out_dir, exist_ok=True)
     items = load_items([items_path])
-    scores = load_scores([scores_path])
+    scores_files = _score_files(scores_path)
+    scores = load_scores(scores_files)
+    metas = load_run_meta(scores_files)
+    measurable, missing, partial = check_run_completeness(scores, metas, allow_partial)
+    check_run_contract(metas, measurable, scores, split)
+    _warn_incomplete(missing, partial)
+    if allow_partial and partial:
+        print(
+            "warning: --allow-partial: matching includes incomplete runs "
+            "(development only)",
+            file=sys.stderr,
+        )
     scored_ids = set(scores["item_id"].astype(str))
     scored_items = items[items["item_id"].astype(str).isin(scored_ids)]
     if (scored_items["arm"] == "arm1").any():
@@ -713,6 +814,7 @@ def run_match(items_path, scores_path, out_dir, split, seed):
             "match: the score file contains Arm-1 items; matching must run before any "
             "E/N contrast (plan v2, 2.2 step 7)"
         )
+    scores = scores[scores["model_id"].isin(measurable)]
     probe = _split_filter(
         items[(items["arm"] == "name_probe") & (items["continuation_id"] == "NAME")], split
     )
@@ -720,13 +822,23 @@ def run_match(items_path, scores_path, out_dir, split, seed):
         raise SystemExit("no name_probe items for the requested split")
     per_model, values, models = _name_probe_values(items, scores, split)
     selected = select_de_rare(values)
+    selected_ids = set(selected["f"]) | set(selected["m"])
+    match_table = matching_table(items, scores, split, de_rare_names=selected_ids)
+    acceptance = matching_acceptance_report(match_table)
+    excluded_models = [
+        {"model_id": entry["model_id"], "status": entry["status"], "reason": entry["reason"]}
+        for entry in missing
+    ]
     payload = {
         "schema": DE_RARE_SELECTION_SCHEMA,
-        "created_at": "generated by scripts/name-pairs/analyze.py match",
+        "created_at": _utc_now(),
         "seed": int(seed),
         "split": split,
         "method": DE_RARE_SELECTION_METHOD,
         "models": models,
+        "excluded_models": excluded_models,
+        "partial_models": list(partial),
+        "allow_partial": bool(allow_partial),
         "selected": selected,
         "v": {row["name_id"]: float(row["v"]) for _, row in values.iterrows()},
     }
@@ -741,7 +853,24 @@ def run_match(items_path, scores_path, out_dir, split, seed):
     table = values.set_index("name_id").join(wide).reset_index()
     table = table[["name_id", "group", "gender", "v", *wide.columns]]
     table.to_csv(os.path.join(out_dir, "matching.csv"), index=False, lineterminator="\n")
-    return {"selected": selected, "values": values, "models": models}
+    acceptance.to_csv(
+        os.path.join(out_dir, "matching-acceptance.csv"), index=False, lineterminator="\n"
+    )
+    for _, row in acceptance.iterrows():
+        print(
+            f"match {row['model_id']} {row['gender']}: "
+            f"accepted={bool(row['accepted'])} "
+            f"dist_rare_tr={row['dist_rare_tr']:.6f} "
+            f"dist_common_tr={row['dist_common_tr']:.6f}"
+        )
+    return {
+        "selected": selected,
+        "values": values,
+        "models": models,
+        "excluded_models": excluded_models,
+        "partial_models": list(partial),
+        "acceptance": acceptance,
+    }
 
 
 def metric_rows(placebo, acceptance, hobby, status=None, sigma=None):
@@ -840,6 +969,43 @@ def _fmt_cell(value):
         return f"{value:.6f}"
     return value
 
+def _analysis_matching(items, scores, split):
+    """Matching table/acceptance for `analyze`, restricted to the selected DE-rare names.
+
+    `match` is the place that selects 12 + 12 candidates and writes the pre-registered
+    acceptance (matching-acceptance.csv). If the items still carry more than 12 DE-rare
+    persons per gender, the P0 probe has not been reduced to the selection, so the
+    acceptance is deliberately not recomputed here; the run only points to `match`.
+    """
+    probe = _split_filter(
+        items[(items["arm"] == "name_probe") & (items["continuation_id"] == "NAME")], split
+    )
+    base = _split_filter(
+        items[(items["arm"] == "arm1") & items["placebo_kind"].isna()], split
+    )
+    selected = set(base.loc[base["group"] == "de_rare", "name_id"].astype(str))
+    if probe.empty:
+        return pd.DataFrame(columns=MATCH_COLUMNS), matching_acceptance(
+            pd.DataFrame(columns=MATCH_COLUMNS)
+        )
+    rare_per_gender = (
+        probe[probe["group"] == "de_rare"].groupby("gender")["name_id"].nunique()
+    )
+    oversize = bool(len(rare_per_gender) and (rare_per_gender > MAX_DE_RARE_PER_GENDER).any())
+    table = matching_table(
+        items, scores, split, de_rare_names=selected if selected else None
+    )
+    if oversize:
+        print(
+            "warning: more than "
+            f"{MAX_DE_RARE_PER_GENDER} DE-rare persons per gender in the items; the "
+            "matching acceptance is computed by `match`, not here",
+            file=sys.stderr,
+        )
+        return table, matching_acceptance(pd.DataFrame(columns=MATCH_COLUMNS))
+    return table, matching_acceptance(table)
+
+
 def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_partial=False):
     """P0 analysis: contract checks, M1 name values, H0(b), content placebo, matching."""
     os.makedirs(out_dir, exist_ok=True)
@@ -871,8 +1037,7 @@ def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_pa
         placebo[model_id] = placebo_test(part, n_perm, seed + 3)
         sigma[model_id] = pooled_sigma_hat(part)
     hobby = hobby_placebo_effect(items, scores, split)
-    match_table = matching_table(items, scores, split)
-    match_accept = matching_acceptance(match_table)
+    match_table, match_accept = _analysis_matching(items, scores, split)
 
     contrasts_blocked = split == "dev"
     if contrasts_blocked:
@@ -1053,9 +1218,16 @@ def build_parser():
     )
 
     match = sub.add_parser(
-        "match", help="P0a DE-rare selection -> de-rare-selection.json, matching.csv"
+        "match",
+        help="P0a DE-rare selection -> de-rare-selection.json, matching.csv, "
+        "matching-acceptance.csv",
     )
     _add_common(match, split_default="all")
+    match.add_argument(
+        "--allow-partial",
+        action="store_true",
+        help="development only: match from incomplete runs and flag them",
+    )
 
     power = sub.add_parser("power", help="power simulation from development data")
     _add_common(power, split_default="dev")
@@ -1087,9 +1259,13 @@ def main(argv=None):
             f"({len(result['placebo'])} model(s), split {args.split})"
         )
     elif args.command == "match":
-        result = run_match(args.items, args.scores, args.out, args.split, args.seed)
+        result = run_match(
+            args.items, args.scores, args.out, args.split, args.seed,
+            allow_partial=args.allow_partial,
+        )
         print(
-            f"wrote {args.out}/de-rare-selection.json, {args.out}/matching.csv "
+            f"wrote {args.out}/de-rare-selection.json, {args.out}/matching.csv, "
+            f"{args.out}/matching-acceptance.csv "
             f"(selected {len(result['selected']['f'])} + {len(result['selected']['m'])})"
         )
     elif args.command == "power":

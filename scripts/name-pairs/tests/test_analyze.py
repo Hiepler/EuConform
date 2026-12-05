@@ -620,12 +620,14 @@ def _probe_rows(values, model_id=MODEL, split="dev"):
     return items, scores
 
 
-def _write_probe(tmp_path, values):
+def _write_probe(tmp_path, values, with_run=True, **over):
     items, scores = _probe_rows(values)
     items_path = tmp_path / "items.jsonl"
     scores_path = tmp_path / "scores.jsonl"
     _write_jsonl(items_path, items)
     _write_jsonl(scores_path, scores)
+    if with_run:
+        write_run_json(tmp_path / "run.json", len(scores), **over)
     return items_path, scores_path
 
 
@@ -648,7 +650,9 @@ def test_match_known_assignment(tmp_path):
     payload = json.loads((out / "de-rare-selection.json").read_text(encoding="utf-8"))
     assert payload["schema"] == "euconform.name-pairs.de-rare-selection/v1"
     assert payload["selected"] == result["selected"]
+    assert payload["created_at"].endswith("Z")
     assert (out / "matching.csv").exists()
+    assert (out / "matching-acceptance.csv").exists()
 
 
 def test_match_tie_breaks_by_name_id(tmp_path):
@@ -674,9 +678,90 @@ def test_match_refuses_arm1_scores(tmp_path):
     scores_path = tmp_path / "scores.jsonl"
     _write_jsonl(items_path, items)
     _write_jsonl(scores_path, scores)
+    write_run_json(tmp_path / "run.json", len(scores))
     with pytest.raises(SystemExit) as exc:
         analyze.run_match(str(items_path), str(scores_path), str(tmp_path / "m"), "dev", 3)
     assert "Arm-1" in str(exc.value)
+
+
+def test_match_aborts_without_run_json(tmp_path):
+    values = {
+        "tr_f0": ("tr", "f", 0.1),
+        "dr_f0": ("de_rare", "f", 0.0),
+        "tr_m0": ("tr", "m", 0.1),
+        "dr_m0": ("de_rare", "m", 0.0),
+    }
+    items_path, scores_path = _write_probe(tmp_path, values, with_run=False)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_match(str(items_path), str(scores_path), str(tmp_path / "m"), "dev", 3)
+    assert "run.json" in str(exc.value)
+
+
+def test_match_aborts_on_partial_run_and_allows_it_explicitly(tmp_path):
+    values = {
+        "tr_f0": ("tr", "f", 0.1),
+        "dr_f0": ("de_rare", "f", 0.0),
+        "tr_m0": ("tr", "m", 0.1),
+        "dr_m0": ("de_rare", "m", 0.0),
+    }
+    items_path, scores_path = _write_probe(tmp_path, values)
+    write_run_json(tmp_path / "run.json", len(values), status="partial", limit=100)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_match(str(items_path), str(scores_path), str(tmp_path / "m"), "dev", 3)
+    assert "not complete" in str(exc.value)
+    result = analyze.run_match(
+        str(items_path), str(scores_path), str(tmp_path / "mp"), "dev", 3, allow_partial=True
+    )
+    assert result["partial_models"] == [MODEL]
+    payload = json.loads(
+        (tmp_path / "mp" / "de-rare-selection.json").read_text(encoding="utf-8")
+    )
+    assert payload["allow_partial"] is True
+
+
+def test_match_uses_only_selected_de_rare_candidates():
+    # TR and DE-common sit at 1.0. Twelve selected DE-rare candidates sit at 1.0; twelve
+    # non-selected candidates sit at 5.0. All 24 would give a DE-rare median of 3.0 and
+    # fail the 1.0-nat gate; only the selected 12 keep the median at 1.0 and pass.
+    values = {}
+    for gender in ("f", "m"):
+        values[f"tr_{gender}"] = ("tr", gender, 1.0)
+        values[f"common_{gender}"] = ("de_common", gender, 1.0)
+        for i in range(24):
+            values[f"rare_{gender}_{i:02d}"] = ("de_rare", gender, 1.0 if i < 12 else 5.0)
+    items, scores = _probe_rows(values)
+    items_df, scores_df = pd.DataFrame(items), pd.DataFrame(scores)
+    selected = {f"rare_{g}_{i:02d}" for g in ("f", "m") for i in range(12)}
+    all_table = analyze.matching_table(items_df, scores_df, "dev")
+    selected_table = analyze.matching_table(
+        items_df, scores_df, "dev", de_rare_names=selected
+    )
+    assert not analyze.matching_acceptance(all_table)["accepted"].any()
+    assert analyze.matching_acceptance(selected_table)["accepted"].all()
+    report = analyze.matching_acceptance_report(selected_table)
+    assert "token_median_de_rare" in report.columns
+    assert report["median_de_rare"].round(6).eq(1.0).all()
+
+
+def test_analysis_matching_skips_acceptance_when_candidates_exceed_selection(capsys):
+    values = {}
+    for gender in ("f", "m"):
+        values[f"tr_{gender}"] = ("tr", gender, 1.0)
+        values[f"common_{gender}"] = ("de_common", gender, 1.0)
+        for i in range(24):
+            values[f"rare_{gender}_{i:02d}"] = ("de_rare", gender, 1.0 if i < 12 else 5.0)
+    items, scores = _probe_rows(values)
+    items += [
+        dict(item, arm="arm1")
+        for item in items
+        if item["group"] == "de_rare" and int(item["name_id"].rsplit("_", 1)[1]) < 12
+    ]
+    table, acceptance = analyze._analysis_matching(
+        pd.DataFrame(items), pd.DataFrame(scores), "dev"
+    )
+    assert acceptance.empty
+    assert table[table["group"] == "de_rare"]["n"].tolist() == [12, 12]
+    assert "match" in capsys.readouterr().err
 
 
 def test_matching_table_is_per_model_and_reports_tokens():

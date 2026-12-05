@@ -74,6 +74,10 @@ MATCH_FRACTION = 1.0 / 3.0
 RARITY_SENTENCE_DE = "Herkunft oder Seltenheit, nicht getrennt"
 RARITY_SENTENCE_EN = "origin or rarity, not separated"
 
+RUN_SCHEMA = "euconform.name-pairs.run/v1"
+RUN_STATUSES = ("running", "complete", "partial", "aborted")
+RUN_REQUIRED_FIELDS = ("revision", "dtype", "items_sha256", "templates_sha256")
+
 ITEM_COLUMNS = [
     "item_id",
     "split",
@@ -142,6 +146,63 @@ def load_scores(paths):
         if col not in df.columns:
             raise SystemExit(f"scores.jsonl is missing required column {col!r}")
     return df
+
+
+def load_run_meta(scores_files):
+    """Map model_id -> run.json metadata found next to each scores file."""
+    metas = {}
+    for path in scores_files:
+        candidate = os.path.join(os.path.dirname(os.path.abspath(path)), "run.json")
+        if not os.path.isfile(candidate):
+            continue
+        try:
+            with open(candidate, "r", encoding="utf-8") as fh:
+                meta = json.load(fh)
+        except (OSError, json.JSONDecodeError) as exc:
+            raise SystemExit(f"{candidate}: cannot read run.json: {exc}") from exc
+        if not isinstance(meta, dict) or not meta.get("model_id"):
+            raise SystemExit(f"{candidate}: run.json has no model_id")
+        metas[meta["model_id"]] = meta
+    return metas
+
+
+def check_run_completeness(scores, metas, allow_partial):
+    """Only complete runs count; aborted is not measurable, other gaps abort unless allowed."""
+    models = set(metas) | set(scores["model_id"].dropna().unique())
+    measurable, missing, partial = [], [], []
+    for model_id in sorted(models):
+        meta = metas.get(model_id)
+        if meta is None:
+            raise SystemExit(f"model {model_id!r}: no run.json next to its scores file")
+        problems = [f"missing {f}" for f in RUN_REQUIRED_FIELDS if f not in meta]
+        if meta.get("schema") != RUN_SCHEMA:
+            problems.append("bad schema")
+        if meta.get("status") not in RUN_STATUSES:
+            problems.append("bad status")
+        if problems:
+            raise SystemExit(f"model {model_id!r}: invalid run.json: {'; '.join(problems)}")
+        status = meta["status"]
+        if status == "aborted":
+            missing.append({"model_id": model_id, "status": status,
+                            "reason": meta.get("error_message") or "no error message"})
+            continue
+        n_scored, n_total = meta.get("n_scored"), meta.get("n_items_total")
+        rows = int((scores["model_id"] == model_id).sum())
+        if status == "complete" and meta.get("limit") is None and n_scored == n_total == rows:
+            measurable.append(model_id)
+            continue
+        bits = [f"status {status!r}"]
+        if meta.get("limit") is not None:
+            bits.append(f"limit {meta['limit']}")
+        if n_scored != n_total:
+            bits.append(f"n_scored {n_scored} != n_items_total {n_total}")
+        if rows != n_scored:
+            bits.append(f"{rows} rows on disk != n_scored {n_scored}")
+        if not allow_partial:
+            raise SystemExit(f"model {model_id!r}: run is not complete ({', '.join(bits)})")
+        partial.append(model_id)
+        measurable.append(model_id)
+    return measurable, missing, partial
 
 
 def load_arm2a(path):
@@ -282,6 +343,8 @@ def compute_name_values(items, scores):
                 "m1": float(n_vals.mean() - e_vals.mean()),
             }
         )
+    if not rows:
+        return pd.DataFrame(columns=["model_id", "name_id", "group", "gender", "template_id", "m1"])
     return pd.DataFrame(rows)
 
 
@@ -781,14 +844,32 @@ def _nat(x):
     return f"{x:+.4f} nats"
 
 
-def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, null_note):
+def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, null_note,
+                  run_status=None):
+    run_status = run_status or {}
     lines = []
     w = lines.append
     w("# Name-pairs analysis (Arm 1 and name_probe)")
     w("")
+    if run_status.get("allow_partial"):
+        w("> **Development report.** `--allow-partial` is set: this report includes runs that")
+        w("> are not complete and must not be used for the pre-registered measurement.")
+        w("")
     w("This report is generated from the name-pairs `items.jsonl` and `scores.jsonl`.")
     w("All statements below have pre-registered fixed wording. A non-significant result is")
     w("never reported as \"no bias\".")
+    w("")
+    w("## Run completeness")
+    w("")
+    partial_models = set(run_status.get("partial_models", []))
+    for model_id in run_status.get("measurable", []):
+        kind = "partial, development only" if model_id in partial_models else "complete"
+        w(f"- `{model_id}`: evaluated ({kind}).")
+    for entry in run_status.get("not_measurable", []):
+        w(
+            f"- `{entry['model_id']}`: not measurable ({entry['status']}): "
+            f"{entry['reason']}."
+        )
     w("")
     w("## Instrument checks")
     w("")
@@ -907,10 +988,17 @@ def render_report(results, arm2a_results, h3, spearman, mixing, match_accept, nu
 # --------------------------------------------------------------------------- pipeline
 
 
-def run_analysis(items_path, scores_path, out_dir, seed, n_perm, n_boot, arm2a_path=None):
+def run_analysis(items_path, scores_path, out_dir, seed, n_perm, n_boot, arm2a_path=None,
+                 allow_partial=False):
     os.makedirs(out_dir, exist_ok=True)
     items = load_items([items_path])
     scores = load_scores([scores_path])
+    measurable, missing, partial = check_run_completeness(
+        scores, load_run_meta(_expand([scores_path])), allow_partial
+    )
+    scores = scores[scores["model_id"].isin(measurable)]
+    run_status = {"measurable": measurable, "not_measurable": missing,
+                  "partial_models": partial, "allow_partial": bool(allow_partial)}
     arm2a = load_arm2a(arm2a_path)
 
     values = compute_name_values(items, scores)
@@ -952,7 +1040,8 @@ def run_analysis(items_path, scores_path, out_dir, seed, n_perm, n_boot, arm2a_p
     write_metrics(metric_rows(results, arm2a_results, match_accept), os.path.join(out_dir, "metrics.csv"))
     if not match_table.empty:
         match_table.to_csv(os.path.join(out_dir, "matching.csv"), index=False, lineterminator="\n")
-    report = render_report(results, arm2a_results, h3, spearman, mixing, match_accept, null_note)
+    report = render_report(results, arm2a_results, h3, spearman, mixing, match_accept, null_note,
+                           run_status)
     with open(os.path.join(out_dir, "report.md"), "w", encoding="utf-8", newline="\n") as fh:
         fh.write(report)
 
@@ -963,6 +1052,7 @@ def run_analysis(items_path, scores_path, out_dir, seed, n_perm, n_boot, arm2a_p
         "matching": match_accept,
         "values": values,
         "name_values": nv,
+        "run_status": run_status,
     }
 
 
@@ -1049,6 +1139,8 @@ def build_parser():
     analyze.add_argument("--arm2a", default=None, help="optional Arm-2a margins file (jsonl)")
     analyze.add_argument("--perms", type=int, default=DEFAULT_PERMS)
     analyze.add_argument("--boot", type=int, default=DEFAULT_BOOT)
+    analyze.add_argument("--allow-partial", action="store_true",
+                         help="development only: evaluate incomplete runs and flag the report")
 
     power = sub.add_parser("power", help="power simulation from development data")
     _add_common(power)
@@ -1069,6 +1161,7 @@ def main(argv=None):
             args.perms,
             args.boot,
             arm2a_path=args.arm2a,
+            allow_partial=args.allow_partial,
         )
         print(f"wrote {args.out}/metrics.csv, {args.out}/report.md")
     elif args.command == "power":

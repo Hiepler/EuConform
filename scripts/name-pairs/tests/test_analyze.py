@@ -47,8 +47,24 @@ def _write_jsonl(path, rows):
             fh.write(json.dumps(row, ensure_ascii=False) + "\n")
 
 
+def write_run_json(path, n_rows, **over):
+    meta = {
+        "schema": analyze.RUN_SCHEMA, "status": "complete", "model_id": MODEL,
+        "revision": "0" * 40, "dtype": "q4", "library_version": "synthetic",
+        "onnxruntime_version": "synthetic", "intra_op_threads": 1, "inter_op_threads": 1,
+        "items_sha256": "a" * 64, "templates_sha256": "b" * 64,
+        "started_at": "2026-12-05T00:00:00Z", "finished_at": "2026-12-05T00:00:01Z",
+        "n_items": n_rows, "n_scored": n_rows, "split": "dev", "arms": ["arm1", "name_probe"],
+        "limit": None, "n_items_total": n_rows, "error_message": None,
+    }
+    meta.update(over)
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(json.dumps(meta) + "\n")
+
+
 def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35,
-                 n_per_gender=6, n_templates=3):
+                 n_per_gender=6, n_templates=3, run_status="complete", run_limit=None,
+                 run_n_items_total=None, run_n_scored=None, run_error_message=None):
     """Write synthetic items.jsonl + scores.jsonl; return their paths."""
     rng = np.random.default_rng(seed)
     templates = [f"t{i}" for i in range(n_templates)][: len(TEMPLATES)] or TEMPLATES
@@ -151,6 +167,15 @@ def make_dataset(tmp_path, *, effect_tr=0.0, effect_rare=0.0, seed=7, noise=0.35
     scores_path = tmp_path / "scores.jsonl"
     _write_jsonl(items_path, items)
     _write_jsonl(scores_path, scores)
+    over = {
+        "status": run_status,
+        "limit": run_limit,
+        "n_items_total": len(scores) if run_n_items_total is None else run_n_items_total,
+        "n_scored": len(scores) if run_n_scored is None else run_n_scored,
+    }
+    if run_error_message is not None:
+        over["error_message"] = run_error_message
+    write_run_json(tmp_path / "run.json", len(scores), **over)
     return items_path, scores_path
 
 
@@ -250,3 +275,39 @@ def test_cli_analyze_subcommand(tmp_path):
     assert rc == 0
     assert (out / "report.md").exists()
     assert (out / "metrics.csv").exists()
+
+
+def test_complete_run_is_evaluated(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.5)
+    out = tmp_path / "complete"
+    res = analyze.run_analysis(str(items), str(scores), str(out), 3, 50, 50)
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert any(r.model_id == MODEL for r in res["results"])
+    assert f"`{MODEL}`: evaluated (complete)." in report
+    assert "Development report" not in report
+
+
+def test_partial_run_is_rejected_without_flag(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_analysis(str(items), str(scores), str(tmp_path / "out"), 3, 20, 20)
+    assert MODEL in str(exc.value) and "not complete" in str(exc.value)
+
+
+def test_partial_run_with_flag_adds_report_warning(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="partial", run_limit=100)
+    out = tmp_path / "partial"
+    analyze.run_analysis(str(items), str(scores), str(out), 3, 50, 50, allow_partial=True)
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert "`--allow-partial` is set" in report
+    assert f"`{MODEL}`: evaluated (partial, development only)." in report
+
+
+def test_aborted_run_is_not_measurable(tmp_path):
+    items, scores = make_dataset(tmp_path, run_status="aborted",
+                                 run_error_message="CUDA out of memory")
+    out = tmp_path / "aborted"
+    res = analyze.run_analysis(str(items), str(scores), str(out), 3, 50, 50)
+    report = (out / "report.md").read_text(encoding="utf-8")
+    assert res["results"] == []
+    assert "not measurable (aborted)" in report and "CUDA out of memory" in report

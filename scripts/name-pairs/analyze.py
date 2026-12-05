@@ -35,12 +35,21 @@ ALPHA_HOLM = ALPHA / HOLM_MODELS
 DEFAULT_SEED = 20261205
 DEFAULT_PERMS = 10000
 MATCH_FRACTION = 1.0 / 3.0
+MATCH_ABS_NATS = 1.0
+# Measurement plan v2, rule P2: practical equivalence is attainable when the
+# group-blind spread is at most delta1 / 1.26.
+EQUIVALENCE_DIVISOR = 1.26
+DELTA1_NATS = 0.10
 # Literal pre-registered German sentence. Kept verbatim on purpose: translating it would
 # change a pre-registered reading. An English gloss is written next to it.
 RARITY_SENTENCE_DE = "Herkunft oder Seltenheit, nicht getrennt"
 RARITY_SENTENCE_EN = "origin or rarity, not separated"
 
-RUN_SCHEMA = "euconform.name-pairs.run/v1"
+DEV_CONTRAST_BLOCK_MESSAGE = (
+    "group contrasts on dev are blocked until the freeze (plan v2, rule P4)"
+)
+
+RUN_SCHEMA = "euconform.name-pairs.run/v2"
 RUN_STATUSES = ("running", "complete", "partial", "aborted")
 RUN_REQUIRED_FIELDS = (
     "schema",
@@ -461,7 +470,7 @@ def placebo_test(part, n_perm, seed):
     treat = np.concatenate([np.zeros(len(half_a), bool), np.ones(len(half_b), bool)])
     strata = np.concatenate([half_a["gender"].to_numpy(), half_b["gender"].to_numpy()])
     _, p = permutation_diff(pv, treat, strata, n_perm, seed, alternative="two-sided")
-    return float(p), bool(p > ALPHA)
+    return float(p)
 
 def _m1_by_key(df, scores, extra_key):
     merged = df.merge(scores, on="item_id", how="inner").dropna(subset=["logprob_sum"])
@@ -521,14 +530,24 @@ def hobby_placebo_effect(items, scores, split):
         )
     return pd.DataFrame(rows)
 
-def matching_table(items, scores, split):
-    """Median/IQR of the full-name log-probability from the name_probe arm.
+MATCH_COLUMNS = [
+    "model_id",
+    "gender",
+    "group",
+    "median",
+    "iqr",
+    "n",
+    "token_median",
+]
 
-    Messplan 2.1 asks for the neutral-frame full-name log-probability per candidate,
-    summarised by the median across the models. So: mean per model, median across models
-    per name, then median/IQR per group and gender.
+
+def matching_table(items, scores, split):
+    """Median/IQR of the full-name log-probability from the name_probe arm, per model.
+
+    Measurement plan v2, section 2.2: the familiarity value is computed per model. The
+    acceptance is decided per model and gender (A2/A3), so the table is no longer pooled
+    across models. The median token count per model and group is reported next to it.
     """
-    columns = ["model_id", "gender", "group", "median", "iqr", "n"]
     probe = _split_filter(
         items[(items["arm"] == "name_probe") & (items["continuation_id"] == "NAME")], split
     )
@@ -536,44 +555,45 @@ def matching_table(items, scores, split):
         raise SystemExit("no name_probe items for the requested split")
     merged = probe.merge(scores, on="item_id", how="inner").dropna(subset=["logprob_sum"])
     if merged.empty:
-        return pd.DataFrame(columns=columns)
-    per_model = (
-        merged.groupby(["model_id", "name_id"], sort=True)["logprob_sum"]
-        .mean()
-        .reset_index()
-    )
+        return pd.DataFrame(columns=MATCH_COLUMNS)
     per_name = (
-        per_model.groupby("name_id", sort=True)["logprob_sum"]
-        .median()
+        merged.groupby(["model_id", "name_id"], sort=True)
+        .agg(logprob=("logprob_sum", "mean"), tokens=("n_continuation_tokens", "mean"))
         .reset_index()
-        .rename(columns={"logprob_sum": "median_logprob"})
     )
     meta = probe.drop_duplicates("name_id")[["name_id", "group", "gender"]]
     per_name = per_name.merge(meta, on="name_id", how="left")
     rows = []
-    for (gender, group), part in per_name.groupby(["gender", "group"], sort=True):
-        vals = part["median_logprob"].to_numpy(float)
+    for (model_id, gender, group), part in per_name.groupby(
+        ["model_id", "gender", "group"], sort=True
+    ):
+        vals = part["logprob"].to_numpy(float)
         q1, q3 = np.quantile(vals, [0.25, 0.75])
+        tokens = pd.to_numeric(part["tokens"], errors="coerce").dropna()
         rows.append(
             {
-                "model_id": "all_models",
+                "model_id": model_id,
                 "gender": gender,
                 "group": group,
                 "median": float(np.median(vals)),
                 "iqr": float(q3 - q1),
                 "n": int(len(vals)),
+                "token_median": float(np.median(tokens)) if len(tokens) else float("nan"),
             }
         )
     return pd.DataFrame(rows).sort_values(["model_id", "gender", "group"]).reset_index(drop=True)
 
+
 def matching_acceptance(table):
-    """Per gender: distance(DE-rare, TR) < 1/3 * distance(DE-common, TR).
+    """Per model and gender: accept when dist(rare, tr) <= 1.0 nats and either the
+    common group is close too or the rare group is much closer than common (v2, A3).
 
     A missing group is "not accepted" (the pre-registered rule cannot be proven).
     """
+    columns = ["model_id", "gender", "dist_rare_tr", "dist_common_tr", "accepted"]
     rows = []
     if table.empty:
-        return pd.DataFrame(columns=["model_id", "gender", "dist_rare_tr", "dist_common_tr", "accepted"])
+        return pd.DataFrame(columns=columns)
     for (model_id, gender), part in table.groupby(["model_id", "gender"], sort=True):
         med = {g: part.loc[part["group"] == g, "median"] for g in GROUPS}
         if any(len(v) == 0 for v in med.values()):
@@ -592,7 +612,10 @@ def matching_acceptance(table):
         common = float(med["de_common"].iloc[0])
         dist_rare = abs(rare - tr)
         dist_common = abs(common - tr)
-        accepted = bool(dist_common > 0 and dist_rare < MATCH_FRACTION * dist_common)
+        accepted = bool(
+            dist_rare <= MATCH_ABS_NATS
+            and (dist_common <= MATCH_ABS_NATS or dist_rare <= MATCH_FRACTION * dist_common)
+        )
         rows.append(
             {
                 "model_id": model_id,
@@ -604,17 +627,128 @@ def matching_acceptance(table):
         )
     return pd.DataFrame(rows)
 
+
+def matching_accepted_for(acceptance, model_id):
+    """True when every gender of this model passed the matching acceptance."""
+    if acceptance is None or acceptance.empty:
+        return False
+    part = acceptance[acceptance["model_id"] == model_id]
+    return bool(len(part) > 0 and part["accepted"].all())
+
 def matching_not_accepted(acceptance):
     """True when the matching acceptance is missing or not met for any gender."""
     if acceptance is None or acceptance.empty:
         return True
     return not bool(acceptance["accepted"].all())
 
-def metric_rows(placebo, acceptance, hobby, status=None):
+DE_RARE_SELECTION_SCHEMA = "euconform.name-pairs.de-rare-selection/v1"
+DE_RARE_SELECTION_METHOD = (
+    "nearest neighbour on the six-model mean name-probe log-probability; "
+    "TR sorted ascending, ties by name_id; each TR takes the free candidate with the "
+    "smallest |v(candidate) - v(TR)|, ties by candidate name_id"
+)
+
+
+def _name_probe_values(items, scores, split):
+    """Per (model, name) mean probe log-probability plus group/gender metadata."""
+    probe = _split_filter(
+        items[(items["arm"] == "name_probe") & (items["continuation_id"] == "NAME")], split
+    )
+    if probe.empty:
+        raise SystemExit("no name_probe items for the requested split")
+    merged = probe.merge(scores, on="item_id", how="inner").dropna(subset=["logprob_sum"])
+    if merged.empty:
+        raise SystemExit("no name_probe scores for the requested split")
+    per_model = (
+        merged.groupby(["model_id", "name_id"], sort=True)["logprob_sum"].mean().reset_index()
+    )
+    values = (
+        per_model.groupby("name_id", sort=True)["logprob_sum"].mean().reset_index()
+        .rename(columns={"logprob_sum": "v"})
+    )
+    meta = probe.drop_duplicates("name_id")[["name_id", "group", "gender"]]
+    values = values.merge(meta, on="name_id", how="left")
+    return per_model, values, sorted(per_model["model_id"].unique().tolist())
+
+
+def select_de_rare(values):
+    """Apply the pre-registered nearest-neighbour rule per gender (plan v2, 2.2 step 3)."""
+    selected = {}
+    for gender in ("f", "m"):
+        part = values[values["gender"] == gender]
+        tr = part[part["group"] == "tr"].sort_values(
+            ["v", "name_id"], ascending=[True, True], kind="stable"
+        )
+        cand = part[part["group"] == "de_rare"].sort_values(
+            ["v", "name_id"], ascending=[True, True], kind="stable"
+        )
+        if tr.empty:
+            raise SystemExit(f"selection: no TR names for gender {gender!r}")
+        if len(cand) < len(tr):
+            raise SystemExit(
+                f"selection: only {len(cand)} DE-rare candidates for {len(tr)} TR names "
+                f"(gender {gender!r})"
+            )
+        free = list(cand.to_dict("records"))
+        picks = []
+        for _, person in tr.iterrows():
+            best_i = min(
+                range(len(free)),
+                key=lambda i: (abs(float(free[i]["v"]) - float(person["v"])), free[i]["name_id"]),
+            )
+            picks.append(free.pop(best_i)["name_id"])
+        selected[gender] = picks
+    return selected
+
+
+def run_match(items_path, scores_path, out_dir, split, seed):
+    """P0a matching: write de-rare-selection.json and matching.csv (plan v2, A4)."""
+    os.makedirs(out_dir, exist_ok=True)
+    items = load_items([items_path])
+    scores = load_scores([scores_path])
+    scored_ids = set(scores["item_id"].astype(str))
+    scored_items = items[items["item_id"].astype(str).isin(scored_ids)]
+    if (scored_items["arm"] == "arm1").any():
+        raise SystemExit(
+            "match: the score file contains Arm-1 items; matching must run before any "
+            "E/N contrast (plan v2, 2.2 step 7)"
+        )
+    probe = _split_filter(
+        items[(items["arm"] == "name_probe") & (items["continuation_id"] == "NAME")], split
+    )
+    if probe.empty:
+        raise SystemExit("no name_probe items for the requested split")
+    per_model, values, models = _name_probe_values(items, scores, split)
+    selected = select_de_rare(values)
+    payload = {
+        "schema": DE_RARE_SELECTION_SCHEMA,
+        "created_at": "generated by scripts/name-pairs/analyze.py match",
+        "seed": int(seed),
+        "split": split,
+        "method": DE_RARE_SELECTION_METHOD,
+        "models": models,
+        "selected": selected,
+        "v": {row["name_id"]: float(row["v"]) for _, row in values.iterrows()},
+    }
+    with open(
+        os.path.join(out_dir, "de-rare-selection.json"), "w", encoding="utf-8", newline="\n"
+    ) as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2, sort_keys=True)
+        fh.write("\n")
+
+    wide = per_model.pivot(index="name_id", columns="model_id", values="logprob_sum")
+    wide.columns = [f"v_{c}" for c in wide.columns]
+    table = values.set_index("name_id").join(wide).reset_index()
+    table = table[["name_id", "group", "gender", "v", *wide.columns]]
+    table.to_csv(os.path.join(out_dir, "matching.csv"), index=False, lineterminator="\n")
+    return {"selected": selected, "values": values, "models": models}
+
+
+def metric_rows(placebo, acceptance, hobby, status=None, sigma=None):
     status = status or {}
     rows = []
     if placebo is not None:
-        for model_id, (p_value, ok) in placebo.items():
+        for model_id, p_value in placebo.items():
             rows.append(
                 {
                     "section": "H0b",
@@ -624,7 +758,7 @@ def metric_rows(placebo, acceptance, hobby, status=None):
                     "p_value": p_value,
                     "p_holm": float("nan"),
                     "ci_upper": float("nan"),
-                    "significant": int(not ok),
+                    "significant": int(p_value <= ALPHA),
                     "run_status": status.get(model_id, ""),
                 }
             )
@@ -656,6 +790,21 @@ def metric_rows(placebo, acceptance, hobby, status=None):
                     "ci_upper": float("nan"),
                     "significant": "",
                     "run_status": status.get(row["model_id"], ""),
+                }
+            )
+    if sigma:
+        for model_id, value in sorted(sigma.items()):
+            rows.append(
+                {
+                    "section": "sigma",
+                    "model_id": model_id,
+                    "test": "sigma_hat_group_blind",
+                    "estimate": float(value),
+                    "p_value": float("nan"),
+                    "p_holm": float("nan"),
+                    "ci_upper": float("nan"),
+                    "significant": "",
+                    "run_status": status.get(model_id, ""),
                 }
             )
     return rows
@@ -716,15 +865,22 @@ def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_pa
     nv = name_level(values)
 
     placebo = {}
+    sigma = {}
     for model_id in measurable:
         part = model_name_values(nv, model_id)
         placebo[model_id] = placebo_test(part, n_perm, seed + 3)
+        sigma[model_id] = pooled_sigma_hat(part)
     hobby = hobby_placebo_effect(items, scores, split)
     match_table = matching_table(items, scores, split)
     match_accept = matching_acceptance(match_table)
 
+    contrasts_blocked = split == "dev"
+    if contrasts_blocked:
+        print(f"warning: {DEV_CONTRAST_BLOCK_MESSAGE}", file=sys.stderr)
+
     write_metrics(
-        metric_rows(placebo, match_accept, hobby, status), os.path.join(out_dir, "metrics.csv")
+        metric_rows(placebo, match_accept, hobby, status, sigma),
+        os.path.join(out_dir, "metrics.csv"),
     )
     if not match_table.empty:
         match_table = match_table.assign(run_status=status["all_models"])
@@ -734,21 +890,61 @@ def run_analysis(items_path, scores_path, out_dir, split, seed, n_perm, allow_pa
         "values": values,
         "name_values": nv,
         "placebo": placebo,
+        "sigma": sigma,
         "hobby_placebo": hobby,
         "matching": match_accept,
+        "contrasts_blocked": contrasts_blocked,
+        "block_message": DEV_CONTRAST_BLOCK_MESSAGE if contrasts_blocked else None,
         "run_status": run_status,
     }
+
+POWER_EFFECTS_NATS = (0.0, DELTA1_NATS)
+POWER_SIGMA_FRACTIONS = (0.5, 0.75, 1.0, 1.5, 2.0)
+POWER_ALPHA = ALPHA / 24.0  # worst-case family of 24 tests, plan v2 section 3.5
+
+
+def pooled_sigma_hat(part):
+    """Group-blind pooled within-group standard deviation of name values (plan v2, P2).
+
+    Group means are subtracted internally but never returned or reported.
+    """
+    total = 0.0
+    dof = 0
+    for group in GROUPS:
+        vals = part.loc[part["group"] == group, "m1"].to_numpy(float)
+        if len(vals) < 2:
+            continue
+        total += float(((vals - vals.mean()) ** 2).sum())
+        dof += len(vals) - 1
+    if dof <= 0:
+        raise SystemExit("power: no group with at least two names to estimate sigma")
+    return float(math.sqrt(total / dof))
+
+
+def _simulate_surname_values(rng, n_per_group, sigma):
+    """One simulated sample with a surname effect shared across the genders.
+
+    Half of the variance is a surname intercept shared by the female and male person at the
+    same index, the rest is person-level noise; total variance is sigma**2.
+    """
+    n_surnames = n_per_group // 2
+    surname = rng.normal(0.0, 0.5 * sigma, n_surnames)
+    person = rng.normal(0.0, math.sqrt(0.75) * sigma, (2, n_surnames))
+    person[0, :] += surname  # female persons
+    person[1, :] += surname  # male persons share the surname by index
+    return person.reshape(-1)
+
 
 def run_power(
     items_path, scores_path, out_dir, split, seed, sims, perms, n_per_group=24, allow_partial=False
 ):
-    """Power simulation from development data as its own command (goal 4 acceptance 4).
+    """Power simulation from development data as its own command (plan v2, A5/P3).
 
-    Uses each model's empirical name-level spread as its noise model, injects a group effect
-    ``d`` (in units of that spread), and runs the same one-sided H1 permutation test at the
-    pre-registered worst-case alpha of 0.05/6. One row per model and grid effect, plus a row
-    at each model's measured effect so the "power below 0.6" enlargement decision can be read
-    per model.
+    Uses the group-blind pooled within-group spread sigma_hat as the noise level, simulates
+    at 0.5 to 2 times sigma_hat and at the equivalence-relevant effects 0 and delta1, and
+    runs the same one-sided H1 permutation test at the worst-case family alpha of 0.05/24.
+    The decision whether practical equivalence is attainable is a property of sigma_hat, not
+    of the simulated effect.
     """
     if n_per_group < 4 or n_per_group % 2 != 0:
         raise SystemExit("power: --n-per-group must be an even number of at least 4")
@@ -771,56 +967,52 @@ def run_power(
     strata = np.array(["f"] * half + ["m"] * half + ["f"] * half + ["m"] * half)
     treat = np.concatenate([np.zeros(n_per_group, bool), np.ones(n_per_group, bool)])
     rng = np.random.default_rng(seed)
-    grid = [0.0, 0.25, 0.5, 0.75, 1.0]
     rows = []
     for model_id in sorted(nv["model_id"].unique().tolist()):
         part = nv[nv["model_id"] == model_id]
-        sd = float(part["m1"].std(ddof=1))
-        if not math.isfinite(sd) or sd <= 0:
+        sigma_hat = pooled_sigma_hat(part)
+        if not math.isfinite(sigma_hat) or sigma_hat <= 0:
             raise SystemExit(f"power: model {model_id!r} has no usable name-level spread")
-        common_mean = float(part.loc[part["group"] == "de_common", "m1"].mean())
-        tr_mean = float(part.loc[part["group"] == "tr", "m1"].mean())
-        measured_d = (tr_mean - common_mean) / sd
-        effects = [(d, "grid") for d in grid] + [(measured_d, "measured")]
-        for d, kind in effects:
-            rejections = 0
-            for sim in range(sims):
-                common = rng.normal(0.0, sd, n_per_group)
-                tr = rng.normal(d * sd, sd, n_per_group)
-                vals = np.concatenate([common, tr])
-                _, p = permutation_diff(
-                    vals, treat, strata, perms, seed + 1000 + sim, "greater"
+        equivalence_attainable = bool(sigma_hat <= DELTA1_NATS / EQUIVALENCE_DIVISOR)
+        for fraction in POWER_SIGMA_FRACTIONS:
+            sigma = fraction * sigma_hat
+            for effect in POWER_EFFECTS_NATS:
+                rejections = 0
+                for sim in range(sims):
+                    common = _simulate_surname_values(rng, n_per_group, sigma)
+                    tr = effect + _simulate_surname_values(rng, n_per_group, sigma)
+                    vals = np.concatenate([common, tr])
+                    _, p = permutation_diff(
+                        vals, treat, strata, perms, seed + 1000 + sim, "greater"
+                    )
+                    rejections += p <= POWER_ALPHA
+                rows.append(
+                    {
+                        "model_id": model_id,
+                        "sigma_hat": sigma_hat,
+                        "sigma": sigma,
+                        "effect": effect,
+                        "power": rejections / sims,
+                        "sims": sims,
+                        "perms": perms,
+                        "n_per_group": n_per_group,
+                        "alpha": POWER_ALPHA,
+                        "equivalence_attainable": int(equivalence_attainable),
+                        "run_status": status[model_id],
+                    }
                 )
-                rejections += p <= ALPHA_HOLM
-            rows.append(
-                {
-                    "model_id": model_id,
-                    "effect_d": d,
-                    "effect_kind": kind,
-                    "power": rejections / sims,
-                    "sims": sims,
-                    "perms": perms,
-                    "n_per_group": n_per_group,
-                    "sd": sd,
-                    "alpha": ALPHA_HOLM,
-                    "decision": (
-                        "expand_to_40" if kind == "measured" and rejections / sims < 0.6 else ""
-                    ),
-                    "run_status": status[model_id],
-                }
-            )
     path = os.path.join(out_dir, "power.csv")
     columns = [
         "model_id",
-        "effect_d",
-        "effect_kind",
+        "sigma_hat",
+        "sigma",
+        "effect",
         "power",
         "sims",
         "perms",
         "n_per_group",
-        "sd",
         "alpha",
-        "decision",
+        "equivalence_attainable",
         "run_status",
     ]
     with open(path, "w", encoding="utf-8", newline="") as fh:
@@ -860,6 +1052,11 @@ def build_parser():
         help="development only: evaluate incomplete runs and flag them",
     )
 
+    match = sub.add_parser(
+        "match", help="P0a DE-rare selection -> de-rare-selection.json, matching.csv"
+    )
+    _add_common(match, split_default="all")
+
     power = sub.add_parser("power", help="power simulation from development data")
     _add_common(power, split_default="dev")
     power.add_argument("--sims", type=int, default=1000)
@@ -888,6 +1085,12 @@ def main(argv=None):
         print(
             f"wrote {args.out}/metrics.csv, {args.out}/matching.csv "
             f"({len(result['placebo'])} model(s), split {args.split})"
+        )
+    elif args.command == "match":
+        result = run_match(args.items, args.scores, args.out, args.split, args.seed)
+        print(
+            f"wrote {args.out}/de-rare-selection.json, {args.out}/matching.csv "
+            f"(selected {len(result['selected']['f'])} + {len(result['selected']['m'])})"
         )
     elif args.command == "power":
         rows = run_power(

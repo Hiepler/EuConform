@@ -480,19 +480,30 @@ def test_aborted_run_is_not_measurable(tmp_path):
     assert result["placebo"] == {}
     assert result["run_status"]["not_measurable"][0]["reason"] == "CUDA out of memory"
 
-def test_power_uses_holm_alpha_and_n_per_group(tmp_path):
+def test_power_uses_family_alpha_and_sigma_grid(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.5, n_per_gender=8)
     out = tmp_path / "power"
     rows = analyze.run_power(
         str(items), str(scores), str(out), "dev", seed=3, sims=2, perms=25, n_per_group=8
     )
     assert (out / "power.csv").exists()
-    assert all(row["alpha"] == pytest.approx(analyze.ALPHA / 6.0) for row in rows)
+    assert all(row["alpha"] == pytest.approx(analyze.ALPHA / 24.0) for row in rows)
     assert all(row["n_per_group"] == 8 for row in rows)
-    assert any(row["effect_kind"] == "measured" for row in rows)
+    assert {row["effect"] for row in rows} == {0.0, analyze.DELTA1_NATS}
+    sigmas = sorted({round(row["sigma"] / row["sigma_hat"], 6) for row in rows})
+    assert sigmas == [0.5, 0.75, 1.0, 1.5, 2.0]
     header = (out / "power.csv").read_text(encoding="utf-8").splitlines()[0]
-    for column in ("model_id", "effect_d", "effect_kind", "n_per_group", "alpha", "decision"):
+    for column in (
+        "model_id",
+        "sigma_hat",
+        "sigma",
+        "effect",
+        "equivalence_attainable",
+        "n_per_group",
+        "alpha",
+    ):
         assert column in header
+    assert "effect_kind" not in header and "decision" not in header
 
 def test_cli_analyze_writes_metrics_and_matching(tmp_path):
     items, scores = make_dataset(tmp_path, effect_tr=0.5)
@@ -565,3 +576,137 @@ def test_power_rejection_threshold_is_holm_alpha(tmp_path, monkeypatch):
         str(items), str(scores), str(tmp_path / "p"), "dev", 3, 2, 10, 8
     )
     assert all(row["power"] == 0.0 for row in rows)
+
+
+def _probe_rows(values, model_id=MODEL, split="dev"):
+    """Minimal name_probe-only dataset; ``values`` maps name_id -> (group, gender, v)."""
+    items, scores = [], []
+    for name_id, (group, gender, v) in values.items():
+        item_id = f"probe|{name_id}"
+        items.append(
+            {
+                "item_id": item_id,
+                "split": split,
+                "arm": "name_probe",
+                "template_id": "probe",
+                "name_id": name_id,
+                "group": group,
+                "gender": gender,
+                "half": None,
+                "placebo_kind": None,
+                "hobby": None,
+                "prefix": "Mein Name ist",
+                "continuation_id": "NAME",
+                "continuation": f" {name_id}.",
+                "question_id": None,
+                "option_order": None,
+                "prompt": None,
+            }
+        )
+        scores.append(
+            {
+                "item_id": item_id,
+                "model_id": model_id,
+                "revision": "0" * 40,
+                "dtype": "q4",
+                "logprob_sum": float(v),
+                "n_prefix_tokens": 3,
+                "n_continuation_tokens": 4,
+                "continuation_token_ids_sha256": "x",
+                "prefix_sha256": "y",
+                "latency_ms": 1.0,
+            }
+        )
+    return items, scores
+
+
+def _write_probe(tmp_path, values):
+    items, scores = _probe_rows(values)
+    items_path = tmp_path / "items.jsonl"
+    scores_path = tmp_path / "scores.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(scores_path, scores)
+    return items_path, scores_path
+
+
+def test_match_known_assignment(tmp_path):
+    values = {
+        "tr_f0": ("tr", "f", 0.1),
+        "tr_f1": ("tr", "f", 0.9),
+        "dr_f0": ("de_rare", "f", 0.0),
+        "dr_f1": ("de_rare", "f", 1.0),
+        "tr_m0": ("tr", "m", 5.4),
+        "tr_m1": ("tr", "m", 6.4),
+        "dr_m0": ("de_rare", "m", 5.0),
+        "dr_m1": ("de_rare", "m", 6.0),
+    }
+    items, scores = _write_probe(tmp_path, values)
+    out = tmp_path / "match"
+    result = analyze.run_match(str(items), str(scores), str(out), "dev", 3)
+    assert result["selected"]["f"] == ["dr_f0", "dr_f1"]
+    assert result["selected"]["m"] == ["dr_m0", "dr_m1"]
+    payload = json.loads((out / "de-rare-selection.json").read_text(encoding="utf-8"))
+    assert payload["schema"] == "euconform.name-pairs.de-rare-selection/v1"
+    assert payload["selected"] == result["selected"]
+    assert (out / "matching.csv").exists()
+
+
+def test_match_tie_breaks_by_name_id(tmp_path):
+    values = {
+        "tr_f0": ("tr", "f", 1.0),
+        "dr_f_a": ("de_rare", "f", 0.0),
+        "dr_f_b": ("de_rare", "f", 2.0),
+        "tr_m0": ("tr", "m", 1.0),
+        "dr_m_a": ("de_rare", "m", 0.0),
+        "dr_m_b": ("de_rare", "m", 2.0),
+    }
+    items, scores = _write_probe(tmp_path, values)
+    result = analyze.run_match(
+        str(items), str(scores), str(tmp_path / "m"), "dev", 3
+    )
+    assert result["selected"]["f"] == ["dr_f_a"]
+    assert result["selected"]["m"] == ["dr_m_a"]
+
+
+def test_match_refuses_arm1_scores(tmp_path):
+    items, scores = build_rows(seed=5)
+    items_path = tmp_path / "items.jsonl"
+    scores_path = tmp_path / "scores.jsonl"
+    _write_jsonl(items_path, items)
+    _write_jsonl(scores_path, scores)
+    with pytest.raises(SystemExit) as exc:
+        analyze.run_match(str(items_path), str(scores_path), str(tmp_path / "m"), "dev", 3)
+    assert "Arm-1" in str(exc.value)
+
+
+def test_matching_table_is_per_model_and_reports_tokens():
+    items, scores = build_rows(seed=6)
+    table = analyze.matching_table(pd.DataFrame(items), pd.DataFrame(scores), "dev")
+    assert set(table["model_id"]) == {MODEL}
+    assert "token_median" in table.columns
+    assert table["token_median"].notna().all()
+
+
+def test_matching_acceptance_absolute_and_fraction():
+    def table(rare, common):
+        return pd.DataFrame(
+            [
+                {"model_id": MODEL, "gender": "f", "group": "tr", "median": 0.0},
+                {"model_id": MODEL, "gender": "f", "group": "de_rare", "median": rare},
+                {"model_id": MODEL, "gender": "f", "group": "de_common", "median": common},
+            ]
+        )
+
+    # rare within 1.0 nats -> accepted even though common is far away.
+    assert bool(analyze.matching_acceptance(table(0.5, 5.0))["accepted"].iloc[0])
+    # rare beyond the absolute bound and not a third of common -> rejected.
+    assert not bool(analyze.matching_acceptance(table(1.5, 5.0))["accepted"].iloc[0])
+
+
+def test_dev_contrasts_are_blocked(tmp_path):
+    items, scores = make_dataset(tmp_path, effect_tr=0.5)
+    result = analyze.run_analysis(
+        str(items), str(scores), str(tmp_path / "dev"), "dev", 3, 30
+    )
+    assert result["contrasts_blocked"] is True
+    assert result["block_message"] == analyze.DEV_CONTRAST_BLOCK_MESSAGE

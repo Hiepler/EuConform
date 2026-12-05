@@ -97,3 +97,46 @@ export interface NamePairsManifest {
   group_counts: Record<NamePairsGroup, number>;
   continuations: ContinuationId[];
 }
+
+/** `run.json` schema id for the name-pairs runner. */
+export const NAME_PAIRS_RUN_SCHEMA = "euconform.name-pairs.run/v1";
+
+export type NamePairsRunStatus = "running" | "complete" | "aborted";
+
+/** `run.json`: identifies a run so a `--resume` cannot silently mix measurements. */
+export interface NamePairsRunMeta {
+  schema: typeof NAME_PAIRS_RUN_SCHEMA;
+  status: NamePairsRunStatus;
+  model_id: string;
+  /** 40-hex commit sha; never a branch name. */
+  revision: string;
+  dtype: string;
+  library_version: string;
+  onnxruntime_version: string;
+  intra_op_threads: number;
+  inter_op_threads: number;
+  /** SHA-256 of the exact `items.jsonl` that was read. */
+  items_sha256: string;
+  /** SHA-256 of the shipped templates file the items were generated from. */
+  templates_sha256: string;
+  started_at: string;
+  finished_at: string | null;
+  n_items: number;
+  n_scored: number;
+  /** Only on an aborted run: the failing item and message, or the load error. */
+  error_message: string | null;
+}
+
+/** One line of `scores.jsonl` (arm 1 and name_probe). */
+export interface NamePairsScoreRow {
+  item_id: string;
+  model_id: string;
+  revision: string;
+  dtype: string;
+  logprob_sum: number;
+  n_prefix_tokens: number;
+  n_continuation_tokens: number;
+  continuation_token_ids_sha256: string;
+  prefix_sha256: string;
+  latency_ms: number;
+}

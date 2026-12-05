@@ -1,5 +1,6 @@
 import { defineCommand } from "citty";
 import generateCommand from "../name-pairs/generate-command";
+import runCommand from "../name-pairs/run-command";
 
 export default defineCommand({
   meta: {
@@ -8,5 +9,6 @@ export default defineCommand({
   },
   subCommands: {
     generate: generateCommand,
+    run: runCommand,
   },
 });

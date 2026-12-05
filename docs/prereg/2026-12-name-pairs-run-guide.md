@@ -37,8 +37,9 @@ RUN_MODEL_TESTS=1 pnpm --filter @euconform/cli exec vitest run tests/name-pairs-
 RUN_MODEL_TESTS=1 pnpm --filter @euconform/core exec vitest run tests/inference/continuation-scoring.integration.test.ts
 ```
 
-**Success:** both calls end with `1 passed`. A failure means the repeat tolerance
-(|ΔlogP| ≤ 1e-5 relative) does not hold; stop and send the output to the pool.
+**Success:** the CLI file has two cases: the parent reports `1 passed` and `1 skipped`, its
+spawned child reports `1 passed`; the core file reports `1 passed`. A failure means the repeat
+tolerance (|ΔlogP| ≤ 1e-5 relative) does not hold; stop and send the output to the pool.
 
 ## Step 2: P0 on the dev split, one unattended command
 
@@ -71,7 +72,9 @@ approved by the experiment designer before the pre-registration commit.
 | terminal closed, sleep, power cut | run interrupted | run the same command again; it resumes |
 | `--revision is required` | missing/incorrect pin | use the 40-hex revision from the script |
 | `Cannot resume: "…" differs` | model, dtype, threads, files or selection changed | do not delete directories; report to the pool |
-| model load error, `ENOSPC`, killed process | RAM or disk too small | `run.json` is `aborted`; free space or report, then rerun |
+| model load error, `ENOSPC` while loading | load failed before scoring | `run.json` is `aborted`; free space or report, then rerun |
 | `items line … is not valid JSON` | corrupt item file | regenerate the item set from the same seed |
 
-Do not edit anything under the run output directory; those files are the raw evidence.
+A hard kill (or power cut) leaves `run.json` as `running`; the same command with `--resume`
+continues the run. Do not edit anything under the run output directory; those files are the raw
+evidence.

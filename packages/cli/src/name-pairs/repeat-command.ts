@@ -4,7 +4,13 @@ import { defineCommand } from "citty";
 import consola from "consola";
 import { SESSION_THREADS, loadModel } from "../paired-eval/load-model";
 import { exitWithError } from "../utils/exit";
-import { type RepeatScoredRow, repeatTolerance, runRepeat, selectRepeatSample } from "./repeat";
+import {
+  type RepeatScoredRow,
+  readRecordedThreads,
+  repeatTolerance,
+  runRepeat,
+  selectRepeatSample,
+} from "./repeat";
 import {
   assertPinnedRevision,
   createContinuationScorer,
@@ -51,29 +57,6 @@ function oneOf<T extends string>(value: string, allowed: readonly T[], flag: str
     );
   }
   return value as T;
-}
-
-async function readRecordedThreads(
-  runJsonPath: string
-): Promise<{ intra_op_threads: number; inter_op_threads: number } | null> {
-  let text: string;
-  try {
-    text = await readFile(runJsonPath, "utf-8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw error;
-  }
-  const meta = JSON.parse(text) as Partial<{
-    intra_op_threads: number;
-    inter_op_threads: number;
-  }>;
-  if (typeof meta.intra_op_threads !== "number" || typeof meta.inter_op_threads !== "number") {
-    return null;
-  }
-  return {
-    intra_op_threads: meta.intra_op_threads,
-    inter_op_threads: meta.inter_op_threads,
-  };
 }
 
 async function execute(args: Record<string, unknown>): Promise<void> {

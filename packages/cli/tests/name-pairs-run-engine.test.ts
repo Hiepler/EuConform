@@ -15,6 +15,8 @@ import {
 } from "../src/name-pairs/run-engine";
 
 const identity: NamePairsRunIdentity = {
+  add_special_tokens: true,
+  bos_token_id: null,
   model_id: "fake/model",
   revision: "a".repeat(40),
   dtype: "q4",
@@ -64,6 +66,7 @@ function fakeScorer(failOn?: string): NamePairsItemScorer & { calls: string[] } 
       const n = Number(item.item_id.slice(-6, -3));
       return {
         logprob_sum: -0.5 - n / 1000,
+        first_token_id: 1,
         n_prefix_tokens: 10 + n,
         n_continuation_tokens: 4,
         continuation_token_ids_sha256: `${n}`.padStart(64, "d"),
@@ -151,7 +154,7 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
     });
     const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
     expect(validateNamePairsRunMeta(meta)).toEqual([]);
-    expect(meta.schema).toBe("euconform.name-pairs.run/v1");
+    expect(meta.schema).toBe("euconform.name-pairs.run/v2");
     expect(meta.status).toBe("complete");
     expect(meta.revision).toBe(identity.revision);
     expect(meta.n_items).toBe(5);
@@ -164,6 +167,7 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
       "model_id",
       "revision",
       "dtype",
+      "first_token_id",
       "logprob_sum",
       "n_prefix_tokens",
       "n_continuation_tokens",
@@ -205,6 +209,41 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
         clock,
       })
     ).rejects.toThrow(/Cannot resume: "model_id" differs/);
+  });
+
+  it("(2) aborts when the first prefix token changes within a run (gate G-c)", async () => {
+    const items = makeItems(4);
+    const dir = await tmp();
+    let call = 0;
+    const changing: NamePairsItemScorer = {
+      async score() {
+        call += 1;
+        return {
+          logprob_sum: -0.5,
+          first_token_id: call === 1 ? 1 : 2,
+          n_prefix_tokens: 10,
+          n_continuation_tokens: 4,
+          continuation_token_ids_sha256: "d".repeat(64),
+          prefix_sha256: "e".repeat(64),
+        };
+      },
+    };
+    await expect(
+      runNamePairs({
+        items,
+        selection,
+        outDir: dir,
+        resume: false,
+        scorer: changing,
+        identity,
+        clock,
+      })
+    ).rejects.toThrow(/gate G-c/);
+    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(meta.status).toBe("aborted");
+    expect(meta.first_token_id).toBe(1);
+    expect(meta.error_message).toContain("gate G-c");
+    expect(await rows(dir)).toHaveLength(1);
   });
 
   it("rejects arm2a items in continuation mode", () => {

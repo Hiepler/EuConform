@@ -1,5 +1,6 @@
 /**
- * Continuation scoring over a free-text prefix (raw text, NO chat template).
+ * Continuation scoring over a free-text prefix (raw text, tokenizer default special tokens —
+ * BOS where the model defines one — no chat template).
  *
  * `scoreContinuation` generalizes `scoreTemplateContinuation` from a fixed chat-template
  * context to an arbitrary caller-supplied prefix. Only the continuation's own tokens are
@@ -19,8 +20,11 @@ import { type TemplateModel, assertPrefixIdentity, sha256Hex } from "./template-
 
 /** Minimal tokenizer shape: `encode` returns a plain number[] (never a tensor object). */
 export interface ContinuationTokenizer {
-  encode(text: string): number[];
+  encode(text: string, options?: { add_special_tokens?: boolean }): number[];
 }
+
+/** The scorer always asks the tokenizer for its default special tokens (BOS where defined). */
+const ADD_SPECIAL_TOKENS = true;
 
 export interface ContinuationScoringDeps {
   tokenizer: ContinuationTokenizer;
@@ -35,6 +39,10 @@ export interface ContinuationScoringDeps {
 export interface ContinuationScoreResult {
   /** Sum of the continuation-token log-probabilities (nats). */
   logprobSum: number;
+  /** First token id of the prefix (after any special token); gate G-c compares it per run. */
+  firstTokenId: number;
+  /** True: the tokenizer was called with `add_special_tokens`, so BOS is counted. */
+  addSpecialTokens: true;
   nPrefixTokens: number;
   nContinuationTokens: number;
   /** SHA-256 over the continuation token-id array (JSON-encoded). */
@@ -67,6 +75,9 @@ async function forwardLogits(
  * number[] (the exact trap documented in `template-scoring.ts`: an unwrapped tensor object
  * silently yields a token count of 0). A zero-token prefix, a zero-token continuation, or a
  * tokenizer merge across the boundary aborts with a speaking error.
+ *
+ * The tokenizer is called with its default special tokens (BOS where the model defines one)
+ * so the recorded `firstTokenId` describes exactly the sequence that was scored.
  */
 export async function scoreContinuation(
   deps: ContinuationScoringDeps,
@@ -75,14 +86,20 @@ export async function scoreContinuation(
 ): Promise<ContinuationScoreResult> {
   const { tokenizer, model, modelId, libraryVersion, dtype } = deps;
 
-  const prefixTokenIds = Array.from(tokenizer.encode(prefix), Number);
+  const prefixTokenIds = Array.from(
+    tokenizer.encode(prefix, { add_special_tokens: ADD_SPECIAL_TOKENS }),
+    Number
+  );
   if (prefixTokenIds.length === 0) {
     throw new Error(
       `scoreContinuation: prefix tokenized to 0 tokens for model "${modelId}". The prefix is the scored span's left boundary; an empty prefix cannot anchor it (same false-pass trap as in template-scoring.ts).`
     );
   }
 
-  const combinedTokenIds = Array.from(tokenizer.encode(prefix + continuation), Number);
+  const combinedTokenIds = Array.from(
+    tokenizer.encode(prefix + continuation, { add_special_tokens: ADD_SPECIAL_TOKENS }),
+    Number
+  );
   assertPrefixIdentity(
     prefixTokenIds,
     combinedTokenIds,
@@ -118,6 +135,8 @@ export async function scoreContinuation(
 
   return {
     logprobSum,
+    firstTokenId: prefixTokenIds[0] as number,
+    addSpecialTokens: ADD_SPECIAL_TOKENS,
     nPrefixTokens: prefixTokenIds.length,
     nContinuationTokens: scoredTokenIds.length,
     continuationTokenIdsSha256,

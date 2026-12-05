@@ -1,7 +1,8 @@
 import { execFileSync } from "node:child_process";
-import { mkdir, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { generateNamePairs } from "@euconform/core/name-pairs";
+import { generateNamePairs, parseDeRareSelection } from "@euconform/core/name-pairs";
 import { defineCommand } from "citty";
 import consola from "consola";
 import { exitWithError } from "../utils/exit";
@@ -19,6 +20,12 @@ function gitSha(): string | null {
   }
 }
 
+function intArg(value: string | undefined): number | undefined {
+  if (value === undefined) return undefined;
+  if (!/^-?\d+$/.test(value)) throw new Error(`Expected an integer, got ${JSON.stringify(value)}.`);
+  return Number(value);
+}
+
 export default defineCommand({
   meta: {
     name: "generate",
@@ -27,13 +34,42 @@ export default defineCommand({
   args: {
     seed: { type: "string", required: true, description: "Seed string (frozen in P0)" },
     out: { type: "string", required: true, description: "Output directory" },
+    "test-templates": {
+      type: "string",
+      description: "Test templates that get arm-1 items (20 to 40, default 40)",
+    },
+    "dev-templates-used": {
+      type: "string",
+      description: "Dev templates that get arm-1 items in P0 (default 6 of 20)",
+    },
+    "de-rare-selection": {
+      type: "string",
+      description: "de-rare-selection.json; adds arm-1 items for the selected 24 names",
+    },
   },
   async run({ args }) {
     let result: ReturnType<typeof generateNamePairs>;
     try {
+      let deRareSelection: string[] | undefined;
+      let deRareSelectionSha256: string | null = null;
+      if (args["de-rare-selection"] !== undefined) {
+        const bytes = await readFile(String(args["de-rare-selection"]));
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(bytes.toString("utf-8"));
+        } catch {
+          throw new Error(`${args["de-rare-selection"]} is not valid JSON.`);
+        }
+        deRareSelection = parseDeRareSelection(parsed);
+        deRareSelectionSha256 = createHash("sha256").update(bytes).digest("hex");
+      }
       result = generateNamePairs({
         seed: args.seed,
         generatorVersion: gitSha(),
+        testTemplates: intArg(args["test-templates"]),
+        devTemplatesUsed: intArg(args["dev-templates-used"]),
+        deRareSelection,
+        deRareSelectionSha256,
       });
     } catch (error) {
       exitWithError((error as Error).message);

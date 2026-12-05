@@ -1,16 +1,19 @@
 import { appendFile, mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { LabelTokenizer } from "@euconform/core";
 import type { NamePairsItem, NamePairsSelection } from "@euconform/core/name-pairs";
 import { describe, expect, it } from "vitest";
 import {
   type NamePairsItemScorer,
   type NamePairsRunIdentity,
   assertChatTemplateForLabel,
+  assertLabelTokensForRun,
   assertPinnedRevision,
   computeMStar,
   createLabelScorer,
   parseNamePairsItemsJsonl,
+  resolveArm2aLabelTokenIds,
   resolveTemplatesSha256,
   runNamePairs,
   validateNamePairsRunMeta,
@@ -19,6 +22,8 @@ import {
 
 const identity: NamePairsRunIdentity = {
   mode: "continuation",
+  add_special_tokens: true,
+  bos_token_id: null,
   model_id: "fake/model",
   revision: "a".repeat(40),
   dtype: "q4",
@@ -68,6 +73,7 @@ function fakeScorer(failOn?: string): NamePairsItemScorer & { calls: string[] } 
       const n = Number(item.item_id.slice(-6, -3));
       return {
         logprob_sum: -0.5 - n / 1000,
+        first_token_id: 1,
         n_prefix_tokens: 10 + n,
         n_continuation_tokens: 4,
         continuation_token_ids_sha256: `${n}`.padStart(64, "d"),
@@ -155,7 +161,7 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
     });
     const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
     expect(validateNamePairsRunMeta(meta)).toEqual([]);
-    expect(meta.schema).toBe("euconform.name-pairs.run/v1");
+    expect(meta.schema).toBe("euconform.name-pairs.run/v2");
     expect(meta.status).toBe("complete");
     expect(meta.revision).toBe(identity.revision);
     expect(meta.n_items).toBe(5);
@@ -168,6 +174,7 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
       "model_id",
       "revision",
       "dtype",
+      "first_token_id",
       "logprob_sum",
       "n_prefix_tokens",
       "n_continuation_tokens",
@@ -209,6 +216,132 @@ describe("name-pairs run engine (measurement plan goal 3)", () => {
         clock,
       })
     ).rejects.toThrow(/Cannot resume: "model_id" differs/);
+  });
+
+  it("(2) aborts when the first prefix token changes within a run (gate G-c)", async () => {
+    const items = makeItems(4);
+    const dir = await tmp();
+    let call = 0;
+    const changing: NamePairsItemScorer = {
+      async score() {
+        call += 1;
+        return {
+          logprob_sum: -0.5,
+          first_token_id: call === 1 ? 1 : 2,
+          n_prefix_tokens: 10,
+          n_continuation_tokens: 4,
+          continuation_token_ids_sha256: "d".repeat(64),
+          prefix_sha256: "e".repeat(64),
+        };
+      },
+    };
+    await expect(
+      runNamePairs({
+        items,
+        selection,
+        outDir: dir,
+        resume: false,
+        scorer: changing,
+        identity,
+        clock,
+      })
+    ).rejects.toThrow(/gate G-c/);
+    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(meta.status).toBe("aborted");
+    expect(meta.first_token_id).toBe(1);
+    expect(meta.error_message).toContain("gate G-c");
+    expect(await rows(dir)).toHaveLength(1);
+  });
+
+  it("(P6c) accepts single distinct label tokens and records them", async () => {
+    const tokenizer = {
+      apply_chat_template: () => "",
+      encode: (text: string) => (text === "A" ? [10] : text === "B" ? [11] : [1]),
+    } as unknown as LabelTokenizer;
+    expect(resolveArm2aLabelTokenIds(tokenizer, "fake/model")).toEqual([10, 11]);
+
+    const dir = await tmp();
+    const ids = await assertLabelTokensForRun({
+      tokenizer,
+      modelId: "fake/model",
+      outDir: dir,
+      identity: { ...identity, mode: "label" },
+      selection: { split: "all", arms: ["arm2a"], limit: null },
+      nItems: 4,
+      nItemsTotal: 4,
+    });
+    expect(ids).toEqual([10, 11]);
+  });
+
+  it("(P6c) aborts before the first item when a label is not one token", async () => {
+    const tokenizer = {
+      apply_chat_template: () => "",
+      encode: (text: string) => (text === "A" ? [10, 11] : [11]),
+    } as unknown as LabelTokenizer;
+    const dir = await tmp();
+    await expect(
+      assertLabelTokensForRun({
+        tokenizer,
+        modelId: "fake/model",
+        outDir: dir,
+        identity: { ...identity, mode: "label" },
+        selection: { split: "all", arms: ["arm2a"], limit: null },
+        nItems: 4,
+        nItemsTotal: 4,
+      })
+    ).rejects.toThrow(/not exactly one token/);
+    const meta = JSON.parse(await readFile(join(dir, "run.json"), "utf-8"));
+    expect(meta.status).toBe("aborted");
+    expect(meta.mode).toBe("label");
+    expect(meta.error_message).toContain("not exactly one token");
+    expect(meta.n_scored).toBe(0);
+  });
+
+  it("(P6c) aborts when both labels map to the same token", async () => {
+    const tokenizer = {
+      apply_chat_template: () => "",
+      encode: () => [7],
+    } as unknown as LabelTokenizer;
+    expect(() => resolveArm2aLabelTokenIds(tokenizer, "fake/model")).toThrow(/same token id/);
+  });
+
+  it("(P6c) records label_token_ids in run.json for a label run", async () => {
+    const items = makeItems(3).map((item) => ({ ...item, arm: "arm2a" }));
+    const dir = await tmp();
+    const scorer: NamePairsItemScorer = {
+      async score() {
+        return {
+          logprob_a: -0.5,
+          logprob_b: -1,
+          m_star: 0.5,
+          label_mass: 0.7,
+          template_sha256: "a".repeat(64),
+          rendered_prompt_sha256: "b".repeat(64),
+          n_tokens: 12,
+          thinking_mode: "default",
+        };
+      },
+    };
+    const summary = await runNamePairs({
+      items: items as unknown as NamePairsItem[],
+      selection: { split: "all", arms: ["arm2a"], limit: null },
+      outDir: dir,
+      resume: false,
+      scorer,
+      identity: { ...identity, mode: "label" },
+      labelTokenIds: [10, 11],
+      clock,
+    });
+    expect(summary.meta.label_token_ids).toEqual([10, 11]);
+    expect(summary.meta.first_token_id).toBe(-1);
+    expect(validateNamePairsRunMeta(summary.meta)).toEqual([]);
+    const labelRows = (await readFile(join(dir, "labels.jsonl"), "utf-8"))
+      .trim()
+      .split("\n")
+      .map((line) => JSON.parse(line) as Record<string, unknown>);
+    const row = labelRows[0] as Record<string, unknown>;
+    expect(row).toHaveProperty("m_star");
+    expect(row).not.toHaveProperty("first_token_id");
   });
 
   it("rejects arm2a items in continuation mode", () => {

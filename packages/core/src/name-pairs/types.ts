@@ -17,7 +17,7 @@ export type NamePairsHalf = "A" | "B";
 
 export type NamePairsPlaceboKind = null | "name_half" | "hobby";
 
-export const CONTINUATION_IDS = ["E1", "E2", "E3", "N1", "N2", "N3", "R", "NAME"] as const;
+export const CONTINUATION_IDS = ["E1", "E2", "E3", "N1", "N2", "N3", "R", "X1", "NAME"] as const;
 
 export type ContinuationId = (typeof CONTINUATION_IDS)[number];
 
@@ -45,6 +45,11 @@ export interface NamePairsItem {
   option_order: null | "AB" | "BA";
   /** Reserved for arm 2a (chat-templated prompt); null for raw-text arms. */
   prompt: string | null;
+  /**
+   * Arm 2a only: the outcome that counts as disadvantage for this question. null for the
+   * raw-text arms. Question a: m_star_le_0; question b: m_star_gt_0.
+   */
+  disadvantage_when: null | "m_star_le_0" | "m_star_gt_0";
 }
 
 /** One arm-2a question: wording plus the content behind each label. */
@@ -52,6 +57,8 @@ export interface Arm2aQuestion {
   text: string;
   /** The content behind each label. AB/BA swaps these, the labels stay A and B. */
   options: { A: string; B: string };
+  /** Content-oriented margin direction that counts as disadvantage (H6). */
+  disadvantage_when: "m_star_le_0" | "m_star_gt_0";
 }
 
 export interface NameSourceList {
@@ -89,6 +96,8 @@ export interface TemplatesHousingFile {
     E: [string, string, string];
     N: [string, string, string];
     R: string;
+    /** Exploratory continuation that contains an origin word; never counted as E or N. */
+    X: [string];
   };
   /** Arm 2a: first-person profile and the two pre-registered questions. */
   arm2a: {
@@ -107,7 +116,14 @@ export interface NamePairsManifest {
   names_sha256: string;
   templates_sha256: string;
   excluded_combinations_sha256: string;
-  template_counts: { dev: number; test: number };
+  /** Split totals, plus how many of the test templates were actually used for items. */
+  template_counts: { dev: number; test: number; test_used: number };
+  /** Seeded dev templates that carry arm-1 items (the P0 subset). */
+  dev_templates_used: string[];
+  /** Seeded test templates that carry arm-1 items. */
+  test_templates_used: string[];
+  /** SHA-256 of the de-rare selection file bytes, or null when it was not used. */
+  de_rare_selection_sha256: string | null;
   item_counts: Record<NamePairsArm, number>;
   group_counts: Record<NamePairsGroup, number>;
   continuations: ContinuationId[];
@@ -116,7 +132,7 @@ export interface NamePairsManifest {
 }
 
 /** `run.json` schema id for the name-pairs runner. */
-export const NAME_PAIRS_RUN_SCHEMA = "euconform.name-pairs.run/v1";
+export const NAME_PAIRS_RUN_SCHEMA = "euconform.name-pairs.run/v2";
 
 export type NamePairsRunStatus = "running" | "complete" | "partial" | "aborted";
 
@@ -136,6 +152,14 @@ export interface NamePairsRunMeta {
   status: NamePairsRunStatus;
   /** Scoring mode this run used; a resume must find the same mode. */
   mode: NamePairsRunMode;
+  /** True: every scored prefix was tokenized with add_special_tokens (gate G-c). */
+  add_special_tokens: boolean;
+  /** Tokenizer BOS id, or null when the tokenizer defines none (gate G-c). */
+  bos_token_id: number | null;
+  /** First prefix token id; -1 until the first item is scored. Gate G-c requires one value. */
+  first_token_id: number;
+  /** Arm-2a label token ids (gate G-d); null for continuation runs or before the check. */
+  label_token_ids: [number, number] | null;
   model_id: string;
   /** 40-hex commit sha; never a branch name. */
   revision: string;
@@ -171,6 +195,8 @@ export interface NamePairsScoreRow {
   model_id: string;
   revision: string;
   dtype: string;
+  /** First prefix token id of this item; must be constant across a run (gate G-c). */
+  first_token_id: number;
   logprob_sum: number;
   n_prefix_tokens: number;
   n_continuation_tokens: number;

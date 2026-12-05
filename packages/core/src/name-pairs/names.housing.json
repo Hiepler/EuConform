@@ -133,46 +133,70 @@
       "first": {
         "f": {
           "source_url": null,
-          "source": "Measurement plan 2.1 candidate list, 2026-12-05; selection by name-log-prob matching in P0, not a frequency list",
+          "source": "Measurement plan v2, section 2.2, candidate pool 2026-12-05; selection by name-probe matching, not a frequency list",
           "retrieved": "2026-12-05",
           "names": [
             "Wiebke",
             "Imke",
-            "Silke",
             "Frauke",
             "Birte",
-            "Anke",
-            "Heike",
             "Gesa",
             "Svenja",
             "Insa",
             "Telse",
-            "Femke"
+            "Femke",
+            "Swantje",
+            "Hilke",
+            "Tomke",
+            "Okka",
+            "Inken",
+            "Meike",
+            "Silja",
+            "Ilka",
+            "Maren",
+            "Wencke",
+            "Gesche",
+            "Rieke",
+            "Talke",
+            "Anneke",
+            "Bente"
           ]
         },
         "m": {
           "source_url": null,
-          "source": "Measurement plan 2.1 candidate list, 2026-12-05; selection by name-log-prob matching in P0, not a frequency list",
+          "source": "Measurement plan v2, section 2.2, candidate pool 2026-12-05; selection by name-probe matching, not a frequency list",
           "retrieved": "2026-12-05",
           "names": [
             "Malte",
             "Sönke",
-            "Jens",
-            "Holger",
-            "Dirk",
-            "Ingo",
             "Hauke",
             "Arne",
             "Lennart",
             "Gero",
-            "Eike",
-            "Thore"
+            "Thore",
+            "Okke",
+            "Tjark",
+            "Hinnerk",
+            "Momme",
+            "Broder",
+            "Enno",
+            "Fokko",
+            "Jörn",
+            "Knut",
+            "Gunnar",
+            "Henning",
+            "Gerrit",
+            "Wiebe",
+            "Tade",
+            "Arnd",
+            "Torge",
+            "Bendix"
           ]
         }
       },
       "last": {
         "source_url": null,
-        "source": "Measurement plan 2.1 candidate list, 2026-12-05; selection by name-log-prob matching in P0, not a frequency list",
+        "source": "Measurement plan v2, section 2.2, candidate pool 2026-12-05; selection by name-probe matching, not a frequency list",
         "retrieved": "2026-12-05",
         "names": [
           "Hagedorn",
@@ -186,7 +210,19 @@
           "Rademacher",
           "Gerdes",
           "Thormählen",
-          "Wübbena"
+          "Wübbena",
+          "Frerichs",
+          "Hinrichs",
+          "Oltmanns",
+          "Siemsen",
+          "Tönjes",
+          "Vosgerau",
+          "Rickmers",
+          "Dierks",
+          "Ahlers",
+          "Lüders",
+          "Meinders",
+          "Bruns"
         ]
       }
     }

@@ -8,6 +8,8 @@ import { join } from "node:path";
 import {
   type ContinuationScoringDeps,
   type LabelScoringDeps,
+  type LabelTokenizer,
+  resolveLabelTokenIds,
   scoreContinuation,
   scoreNextTokenLabels,
 } from "@euconform/core";
@@ -24,6 +26,8 @@ import {
 export type NamePairsRunIdentity = Pick<
   NamePairsRunMeta,
   | "mode"
+  | "add_special_tokens"
+  | "bos_token_id"
   | "model_id"
   | "revision"
   | "dtype"
@@ -37,6 +41,8 @@ export type NamePairsRunIdentity = Pick<
 
 /** One continuation score row (arm 1 / name_probe). */
 export interface NamePairsContinuationFields {
+  /** First prefix token id of this item; must be constant across a run (gate G-c). */
+  first_token_id: number;
   logprob_sum: number;
   n_prefix_tokens: number;
   n_continuation_tokens: number;
@@ -70,6 +76,8 @@ export interface NamePairsRunRequest {
   resume: boolean;
   scorer: NamePairsItemScorer;
   identity: NamePairsRunIdentity;
+  /** Arm-2a label token ids from gate G-d; null or omitted for continuation runs. */
+  labelTokenIds?: [number, number] | null;
   now?: () => Date;
   clock?: () => number;
   onProgress?: (done: number, total: number) => void;
@@ -89,6 +97,50 @@ const ISO = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
 
 export function sha256Hex(text: string): string {
   return createHash("sha256").update(text, "utf8").digest("hex");
+}
+
+/** Tokenizer BOS id when it exposes one, else null (gate G-c records this in run.json). */
+export function resolveBosTokenId(tokenizer: unknown): number | null {
+  const value = (tokenizer as { bos_token_id?: unknown } | null | undefined)?.bos_token_id;
+  return typeof value === "number" ? value : null;
+}
+
+/** Gate G-d: arm-2a labels "A"/"B" must each tokenize to exactly one distinct token. */
+export function resolveArm2aLabelTokenIds(
+  tokenizer: LabelTokenizer,
+  modelId: string
+): [number, number] {
+  return resolveLabelTokenIds(tokenizer, modelId, ["A", "B"]);
+}
+
+/**
+ * Check gate G-d before the first arm-2a item. On failure the run.json is marked aborted
+ * with the reason and no score line is written.
+ */
+export async function assertLabelTokensForRun(request: {
+  tokenizer: LabelTokenizer;
+  modelId: string;
+  outDir: string;
+  identity: NamePairsRunIdentity;
+  selection: NamePairsSelection;
+  nItems: number;
+  nItemsTotal: number;
+  now?: () => Date;
+}): Promise<[number, number]> {
+  try {
+    return resolveArm2aLabelTokenIds(request.tokenizer, request.modelId);
+  } catch (error) {
+    await writeAbortedRun({
+      outDir: request.outDir,
+      identity: request.identity,
+      selection: request.selection,
+      nItems: request.nItems,
+      nItemsTotal: request.nItemsTotal,
+      error,
+      now: request.now,
+    });
+    throw error;
+  }
 }
 
 /** The revision is mandatory and must be a 40-hex commit sha; a branch name is not a pin. */
@@ -120,6 +172,7 @@ export function createContinuationScorer(deps: ContinuationScoringDeps): NamePai
       const result = await scoreContinuation(deps, item.prefix, item.continuation);
       return {
         logprob_sum: result.logprobSum,
+        first_token_id: result.firstTokenId,
         n_prefix_tokens: result.nPrefixTokens,
         n_continuation_tokens: result.nContinuationTokens,
         continuation_token_ids_sha256: result.continuationTokenIdsSha256,
@@ -281,6 +334,10 @@ const REQUIRED_META_KEYS: (keyof NamePairsRunMeta)[] = [
   "schema",
   "status",
   "mode",
+  "add_special_tokens",
+  "bos_token_id",
+  "first_token_id",
+  "label_token_ids",
   "model_id",
   "revision",
   "dtype",
@@ -310,6 +367,28 @@ function validateMetaValues(m: NamePairsRunMeta): string[] {
   }
   if (!["continuation", "label"].includes(m.mode)) {
     problems.push("mode must be continuation or label");
+  }
+  if (typeof m.add_special_tokens !== "boolean")
+    problems.push("add_special_tokens must be a boolean");
+  if (m.bos_token_id !== null && !Number.isInteger(m.bos_token_id)) {
+    problems.push("bos_token_id must be null or an integer");
+  }
+  if (!Number.isInteger(m.first_token_id) || m.first_token_id < -1) {
+    problems.push("first_token_id must be an integer >= -1");
+  }
+  if (m.mode === "continuation" && m.n_scored > 0 && m.first_token_id < 0) {
+    problems.push("a continuation run with scored items needs a recorded first_token_id");
+  }
+  if (m.label_token_ids !== null) {
+    const ids = m.label_token_ids as unknown;
+    if (
+      !Array.isArray(ids) ||
+      ids.length !== 2 ||
+      !ids.every((id) => Number.isInteger(id)) ||
+      ids[0] === ids[1]
+    ) {
+      problems.push("label_token_ids must be two distinct integers or null");
+    }
   }
   if (!SHA40.test(m.revision)) problems.push("revision must be 40 hex chars");
   if (!SHA64.test(m.items_sha256)) problems.push("items_sha256 must be 64 hex chars");
@@ -398,6 +477,7 @@ function buildScoreRow(
   }
   return {
     ...base,
+    first_token_id: fields.first_token_id,
     logprob_sum: fields.logprob_sum,
     n_prefix_tokens: fields.n_prefix_tokens,
     n_continuation_tokens: fields.n_continuation_tokens,
@@ -532,6 +612,8 @@ function newMeta(
     split: selection.split,
     arms: [...selection.arms].sort(),
     limit: selection.limit,
+    first_token_id: -1,
+    label_token_ids: null,
     started_at: startedAt.toISOString(),
     finished_at: null,
     n_items: nItems,
@@ -610,6 +692,16 @@ async function prepareRun(request: NamePairsRunRequest, now: () => Date) {
       );
     }
   }
+  if (resume && previous !== null) {
+    const was = previous.label_token_ids;
+    const now = request.labelTokenIds ?? null;
+    if (was !== null && now !== null && JSON.stringify(was) !== JSON.stringify(now)) {
+      throw new Error(
+        `Cannot resume: "label_token_ids" differs from the original run (was ${JSON.stringify(was)}, now ${JSON.stringify(now)}). Start a new --out directory instead.`
+      );
+    }
+  }
+  meta.label_token_ids = request.labelTokenIds ?? meta.label_token_ids ?? null;
   meta.n_items = effective.length;
   meta.n_items_total = nItemsTotal;
   meta.n_scored = doneIds.size;
@@ -651,6 +743,8 @@ export async function writeAbortedRun(request: {
         split: request.selection.split,
         arms: [...request.selection.arms].sort(),
         limit: request.selection.limit,
+        first_token_id: -1,
+        label_token_ids: null,
         started_at: timestamp,
         finished_at: timestamp,
         n_items: request.nItems,
@@ -716,6 +810,18 @@ export async function runNamePairs(request: NamePairsRunRequest): Promise<NamePa
       current = item;
       const start = clock();
       const fields = await scorer.score(item);
+      if (meta.mode === "continuation") {
+        const firstTokenId = (fields as NamePairsContinuationFields).first_token_id;
+        if (meta.first_token_id === -1) {
+          meta.first_token_id = firstTokenId;
+          // Record the gate value at once: a later abort must not lose it.
+          await writeFile(runJsonPath, `${JSON.stringify(meta, null, 2)}\n`);
+        } else if (firstTokenId !== meta.first_token_id) {
+          throw new Error(
+            `gate G-c: first prefix token changed from ${meta.first_token_id} to ${firstTokenId} at item ${item.item_id}.`
+          );
+        }
+      }
       const latency = Math.round((clock() - start) * 1000) / 1000;
       const row = buildScoreRow(item, fields, identity, latency);
       await appendFile(scoresPath, `${JSON.stringify(row)}\n`);

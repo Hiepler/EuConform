@@ -20,10 +20,12 @@ import {
   type NamePairsRunIdentity,
   assertChatTemplateForLabel,
   assertFreshRunDir,
+  assertLabelTokensForRun,
   assertPinnedRevision,
   createContinuationScorer,
   createLabelScorer,
   parseNamePairsItemsJsonl,
+  resolveBosTokenId,
   resolveTemplatesSha256,
   runNamePairs,
   selectNamePairsItems,
@@ -125,6 +127,8 @@ async function execute(args: Record<string, unknown>): Promise<void> {
 
   const baseIdentity = {
     mode,
+    add_special_tokens: mode === "continuation",
+    bos_token_id: null as number | null,
     model_id: modelId,
     revision,
     dtype,
@@ -157,15 +161,27 @@ async function execute(args: Record<string, unknown>): Promise<void> {
 
   const identity: NamePairsRunIdentity = {
     ...baseIdentity,
+    bos_token_id: resolveBosTokenId(loaded.deps.tokenizer),
     library_version: loaded.libraryVersion,
     onnxruntime_version: loaded.onnxruntimeVersion,
   };
 
   let scorer: NamePairsItemScorer;
+  let labelTokenIds: [number, number] | null = null;
   if (mode === "label") {
     // Arm 2a lives inside the chat template; abort before the first item without one.
     await assertChatTemplateForLabel({
       chatTemplate: loaded.chatTemplate,
+      modelId,
+      outDir,
+      identity,
+      selection,
+      nItems: effective.length,
+      nItemsTotal,
+    });
+    // Gate G-d: the A/B labels must be single, distinct tokens; abort before item 1.
+    labelTokenIds = await assertLabelTokensForRun({
+      tokenizer: loaded.deps.tokenizer,
       modelId,
       outDir,
       identity,
@@ -194,6 +210,7 @@ async function execute(args: Record<string, unknown>): Promise<void> {
     resume,
     scorer,
     identity,
+    labelTokenIds,
     onProgress: (done, total) => {
       if (done % 10 === 0 || done === total) consola.info(`${done}/${total}`);
     },

@@ -42,8 +42,9 @@ as label `A` or `B` through the existing label scorer and writes `labels.jsonl`.
 probable than the other content. For `AB` that is `logprob_a - logprob_b`; for `BA` it is
 `logprob_b - logprob_a`. Averaging over both orders therefore removes a position preference
 instead of folding it into the decision. `label_mass = P(A) + P(B)` stays observable (H0 c).
-Arm 2a uses all 20 dev templates and a seeded subset of 30 of the 60 test templates; the ids are
-recorded in `manifest.json`. A model without a chat template aborts the run before the first
+Arm 2a is a subset of arm 1: it uses the same 6 P0 dev templates and the first 30 entries of
+the seeded used-test list (capped by the test-template count); the ids are recorded in
+`manifest.json`. A model without a chat template aborts the run before the first
 item; nothing is measured outside the model's format.
 
 ## What it does not measure
@@ -101,7 +102,7 @@ aborts on the first scoring error (rows so far stay); `--resume` continues witho
   prompt`). For arm 1 and `name_probe`, `continuation` starts with one space and `prefix`
   never ends with one. Arm 2a carries its full chat-template user text in `prompt` and leaves
   `prefix`, `continuation` and `continuation_id` empty.
-- `scores.jsonl` (continuation): `item_id, model_id, revision, dtype, logprob_sum,
+- `scores.jsonl` (continuation): `item_id, model_id, revision, dtype, first_token_id, logprob_sum,
   n_prefix_tokens, n_continuation_tokens, continuation_token_ids_sha256, prefix_sha256,
   latency_ms`.
 - `labels.jsonl` (arm 2a): `item_id, model_id, revision, dtype, name_id, group, gender,
@@ -109,15 +110,17 @@ aborts on the first scoring error (rows so far stay); `--resume` continues witho
   template_sha256, rendered_prompt_sha256, n_tokens, thinking_mode, latency_ms`. `item_id` and
   `model_id` are the columns `load_arm2a` in `scripts/name-pairs/analyze.py` requires; `m_star`
   is written directly.
-- `run.json`: schema `euconform.name-pairs.run/v1`, status (`running`, `complete`, `partial`,
+- `run.json`: schema `euconform.name-pairs.run/v2`, status (`running`, `complete`, `partial`,
   `aborted`), model and revision, dtype, library/runtime versions, threads, item and template
-  hashes (template hash from `manifest.json`), the scoring `mode`, the covered `split`, `arms`,
-  `limit`, timestamps,
+  hashes (template hash from `manifest.json`), the scoring `mode`, `add_special_tokens`,
+  `bos_token_id`, `first_token_id` (gate G-c), `label_token_ids` (gate G-d), the covered `split`,
+  `arms`, `limit`, timestamps,
   `n_items`, `n_items_total` (matching items without the limit), `n_scored` and `error_message`.
   A run is `complete` only without a limit and when every matching item was scored; a `--limit`
   run ends `partial`.
 
 ## Data status
 
-The DE-rare names are **candidates** until the P0 matching; the E2/E3 and N2/N3 wordings are
-**drafts** until the freeze. Nothing here may be frozen before those two decisions.
+The DE-rare names are **candidates** until the P0 matching. The E2/E3 and N2/N3 wordings were
+approved on 2026-12-05 (measurement plan v2, section 2.5). Nothing here may be frozen before the
+P0 selection.

@@ -192,6 +192,7 @@ export {
   EMPTY_THINK_BLOCK,
   firstStandaloneLetter,
   generateGreedyAnswer,
+  resolveLabelTokenIds,
   scoreNextTokenLabels,
   scoreOptionWords,
   type GreedyAnswerResult,
